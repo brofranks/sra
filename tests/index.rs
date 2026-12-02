@@ -533,6 +533,39 @@ fn counting_releases_each_selected_scalar_cell() {
 }
 
 #[test]
+fn dropping_the_context_releases_registered_partitions() {
+    for (index, backend) in reentrant_indexes(1, 3, 4) {
+        let cx = index.context().clone();
+        let root = point(&index, 1);
+        assert!(root.contains(&[1]));
+        drop((root, index));
+        assert_eq!(backend.refs().len(), 1);
+        drop(cx);
+        assert!(backend.refs().is_empty());
+    }
+}
+
+#[test]
+fn context_teardown_releases_partitions_after_index_maintenance_panics() {
+    for (index, backend) in reentrant_indexes(1, 4, 8) {
+        let live = point(&index, 0);
+        let remaining = backend.refs();
+        assert_eq!(remaining.len(), 1);
+        drop(point(&index, 1));
+
+        // The third point forces collection of the second while the first is live.
+        reentrant::PANIC_AFTER_RELEASE.set(true);
+        rejects("partition release failed", || drop(point(&index, 2)));
+        // Ordinary root release still needs admission to the poisoned index.
+        rejects("maintenance must not have panicked", || drop(live));
+        assert_eq!(backend.refs(), remaining);
+
+        drop(index);
+        assert!(backend.refs().is_empty());
+    }
+}
+
+#[test]
 fn collection_and_destruction_release_one_partition_per_node() {
     for (index, backend) in reentrant_indexes(1, 3, 4) {
         let old = point(&index, 1);

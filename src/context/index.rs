@@ -8,7 +8,7 @@ use std::fmt;
 use std::sync::Arc;
 
 use super::{AlgebraId, Context, Predicate};
-use crate::backend::BoolOp;
+use crate::backend::{Algebra, BoolOp};
 use crate::index_store::{Id, Store};
 use crate::util::count::Count;
 
@@ -79,23 +79,21 @@ impl Index {
                 .iter()
                 .find(|store| {
                     store
-                        .layout()
+                        .layout
                         .iter()
-                        .map(|&(index, _)| index)
+                        .copied()
                         .eq(algebras.iter().map(|id| id.index))
                 })
                 .cloned()
         };
         let existing = find(&lock());
         let store = existing.unwrap_or_else(|| {
-            let layout = algebras
-                .iter()
-                .map(|id| (id.index, Arc::clone(&cx.data.algebras[id.index].1)))
-                .collect();
+            let layout = algebras.iter().map(|id| id.index).collect();
             // Arena construction can panic on the target's capacity limits.
             let candidate = Arc::new(Store::new(layout, nodes, edges));
             let mut indexes = lock();
             if let Some(store) = find(&indexes) {
+                // The unregistered store contains only terminals and owns no partitions.
                 return store;
             }
             indexes.push(Arc::clone(&candidate));
@@ -116,7 +114,7 @@ impl Index {
     /// The number of scalar positions in the physical layout.
     #[inline(always)]
     pub fn arity(&self) -> usize {
-        self.store.layout().len()
+        self.store.layout.len()
     }
 
     /// The algebra interpreting the level.
@@ -128,8 +126,13 @@ impl Index {
     pub fn algebra(&self, level: usize) -> AlgebraId {
         AlgebraId {
             context: self.cx.sorts().id(),
-            index: self.store.layout()[level].0,
+            index: self.store.layout[level],
         }
+    }
+
+    #[inline(always)]
+    fn algebras(&self) -> &[Box<dyn Algebra>] {
+        &self.cx.data.algebras
     }
 
     /// The empty tuple set over this layout.
@@ -181,14 +184,14 @@ impl Index {
             assert!(p.algebra() == algebra, "case must use the level's algebra");
             (p.function(), self.id(child))
         });
-        let id = self.store.cases(level, default, cases);
+        let id = self.store.cases(self.algebras(), level, default, cases);
         self.adopt(id)
     }
 
     /// Builds a level from distinct keys in increasing numeric order.
     ///
     /// Keys use the packed encoding of
-    /// [`Algebra::set`](crate::backend::Algebra::set). Each value has a
+    /// [`Algebra::set`]. Each value has a
     /// nonempty continuation. Values outside the keys follow the empty
     /// continuation.
     ///
@@ -198,9 +201,12 @@ impl Index {
     /// disagree with the child count, a child is empty or belongs to another
     /// index, or a retained child starts at or before this level.
     pub fn values(&self, level: usize, keys: &[u64], children: &[IndexRoot]) -> IndexRoot {
-        let id = self
-            .store
-            .values(level, keys, children.iter().map(|child| self.id(child)));
+        let id = self.store.values(
+            self.algebras(),
+            level,
+            keys,
+            children.iter().map(|child| self.id(child)),
+        );
         self.adopt(id)
     }
 }
@@ -255,12 +261,14 @@ impl IndexRoot {
     /// Panics if the tuple has the wrong word count or a value is outside its
     /// level's sort, including at levels skipped by the root.
     pub fn contains(&self, words: &[u64]) -> bool {
-        self.index.store.contains(self.id, words)
+        self.index
+            .store
+            .contains(self.index.algebras(), self.id, words)
     }
 
     /// The exact number of tuples, including all choices at skipped levels.
     pub fn count(&self) -> Count {
-        self.index.store.count(self.id)
+        self.index.store.count(self.index.algebras(), self.id)
     }
 
     /// The native Boolean combination of two tuple sets in the same index.
@@ -269,26 +277,32 @@ impl IndexRoot {
     ///
     /// Panics if the other root belongs to another index.
     pub fn apply(&self, op: BoolOp, other: &Self) -> Self {
-        let id = self.index.store.apply(op, self.id, self.index.id(other));
+        let id = self
+            .index
+            .store
+            .apply(self.index.algebras(), op, self.id, self.index.id(other));
         self.index.adopt(id)
     }
 
     /// The complement of this root over its complete tuple universe.
     pub fn not(&self) -> Self {
-        let id = self.index.store.apply(BoolOp::AndNot, Id::TRUE, self.id);
+        let id = self
+            .index
+            .store
+            .apply(self.index.algebras(), BoolOp::AndNot, Id::TRUE, self.id);
         self.index.adopt(id)
     }
 }
 
 impl Clone for IndexRoot {
     fn clone(&self) -> Self {
-        self.index.store.inc_ref(self.id);
+        self.index.store.inc_ref(self.index.algebras(), self.id);
         self.index.adopt(self.id)
     }
 }
 
 impl Drop for IndexRoot {
     fn drop(&mut self) {
-        self.index.store.dec_ref(self.id);
+        self.index.store.dec_ref(self.index.algebras(), self.id);
     }
 }

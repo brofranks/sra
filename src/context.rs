@@ -34,11 +34,28 @@ struct ContextData {
     fields: HashMap<FuncDecl, AlgebraId>,
     // Indexes release their partitions before algebras and backends drop.
     indexes: Mutex<Vec<Arc<Store>>>,
-    // Each entry records the backend index alongside its bound algebra.
-    // Fields drop in declaration order, so the registry retains its
-    // backends while the algebras drop.
-    algebras: Vec<(usize, Arc<dyn Algebra>)>,
+    // Bindings record the backend index in algebra order.
+    bindings: Vec<usize>,
+    // Fields drop in declaration order, keeping backends live while the
+    // bound algebras drop.
+    algebras: Vec<Box<dyn Algebra>>,
     backends: Vec<(Box<str>, Arc<dyn Backend>)>,
+}
+
+impl Drop for ContextData {
+    fn drop(&mut self) {
+        let indexes = self
+            .indexes
+            .get_mut()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        // Every index drops its store handle before its context. All operations
+        // have finished, and the registry is the sole owner of each store.
+        for store in indexes {
+            Arc::get_mut(store)
+                .expect("the registry must own the last store handle")
+                .release(&self.algebras);
+        }
+    }
 }
 
 /// One owned root reference to a predicate in a bound algebra.
@@ -206,6 +223,7 @@ impl Context {
                 fields: HashMap::new(),
                 indexes: Mutex::default(),
                 algebras: Vec::new(),
+                bindings: Vec::new(),
                 backends: Vec::new(),
             }),
         }
@@ -247,7 +265,8 @@ impl Context {
         self.data
             .algebras
             .iter()
-            .position(|(b, alg)| *b == backend && alg.sort() == sort)
+            .zip(&self.data.bindings)
+            .position(|(a, &b)| b == backend && a.sort() == sort)
             .map(|index| AlgebraId {
                 context: self.sorts().id(),
                 index,
@@ -280,7 +299,8 @@ impl Context {
             .expect("backend must support the requested sort");
         assert!(alg.sort() == sort, "backend bound a different scalar sort");
         let index = data.algebras.len();
-        data.algebras.push((backend, Arc::from(alg)));
+        data.algebras.push(alg);
+        data.bindings.push(backend);
         AlgebraId {
             context: data.sorts.id(),
             index,
@@ -318,7 +338,7 @@ impl Context {
     pub fn bind_field(&mut self, accessor: FuncDecl, name: &str) -> AlgebraId {
         let sort = self.field_sort(accessor);
         if let Some(&id) = self.data.fields.get(&accessor) {
-            let backend = self.data.algebras[id.index].0;
+            let backend = self.data.bindings[id.index];
             assert!(
                 &*self.data.backends[backend].0 == name,
                 "field is already bound to a different backend"
@@ -341,7 +361,7 @@ impl Context {
             id.context == self.data.sorts.id(),
             "algebra belongs to another context"
         );
-        &*self.data.algebras[id.index].1
+        self.data.algebras[id.index].as_ref()
     }
 
     /// The predicate adopting the owned reference to `function` in `algebra`.
