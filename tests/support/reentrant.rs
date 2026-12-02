@@ -17,6 +17,8 @@ use super::BV2;
 thread_local! {
     /// One operation to run when the calling thread builds its next scalar cell.
     pub static ON_CELL: Cell<Option<Box<dyn FnOnce()>>> = const { Cell::new(None) };
+    /// Panics after the next batch of partitions is released on this thread.
+    pub static PANIC_AFTER_RELEASE: Cell<bool> = const { Cell::new(false) };
 }
 
 /// Scalar operations observed by the caller of this backend.
@@ -97,6 +99,10 @@ impl Algebra for Reentrant {
             self.dec_ref(f);
         }
         self.calls.lock().unwrap().dec_refs += 1;
+        assert!(
+            !PANIC_AFTER_RELEASE.replace(false),
+            "partition release failed"
+        );
     }
 
     fn evaluate(&self, f: Function, value: &[u64]) -> u32 {
