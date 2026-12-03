@@ -1,8 +1,9 @@
-//! Shared ownership of logical sorts, backends, algebras, and predicates.
+//! Shared ownership of logical sorts, backends, function managers, and
+//! predicates.
 //!
-//! A [`Context`] interns one bound algebra per registered backend and scalar
-//! sort and identifies it by an [`AlgebraId`]. A [`Predicate`] retains the
-//! context and its root in that algebra. A field binding records the algebra
+//! A [`Context`] interns one bound manager per registered backend and scalar
+//! sort and identifies it by a [`ManagerId`]. A [`Predicate`] retains the
+//! context and its root in that manager. A field binding records the manager
 //! selected for a scalar record member.
 
 use std::collections::HashMap;
@@ -10,7 +11,7 @@ use std::fmt;
 use std::sync::{Arc, Mutex};
 
 use crate::ast::{FuncDecl, Sorts};
-use crate::backend::{Algebra, Backend, BoolOp, Function};
+use crate::backend::{Backend, BoolOp, Function, FunctionManager};
 use crate::bdd::BddStore;
 use crate::index_store::Store;
 use crate::scalar::ScalarSort;
@@ -19,26 +20,26 @@ use crate::util::count::Count;
 
 pub mod index;
 
-/// The ID of a backend binding to one scalar sort within a context.
+/// The ID of a function manager bound to one scalar sort within a context.
 ///
 /// Equal IDs identify the same root namespace. Predicate operations require
-/// all operands to belong to the same algebra.
+/// all operands to belong to the same manager.
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
-pub struct AlgebraId {
+pub struct ManagerId {
     context: u64,
     index: usize,
 }
 
 struct ContextData {
     sorts: Sorts,
-    fields: HashMap<FuncDecl, AlgebraId>,
-    // Indexes release their partitions before algebras and backends drop.
+    fields: HashMap<FuncDecl, ManagerId>,
+    // Indexes release their partitions before function managers and backends drop.
     indexes: Mutex<Vec<Arc<Store>>>,
-    // Bindings record the backend index in algebra order.
+    // Bindings record the backend index in the same order as `managers`.
     bindings: Vec<usize>,
     // Fields drop in declaration order, keeping backends live while the
-    // bound algebras drop.
-    algebras: Vec<Box<dyn Algebra>>,
+    // bound managers drop.
+    managers: Vec<Box<dyn FunctionManager>>,
     backends: Vec<(Box<str>, Arc<dyn Backend>)>,
 }
 
@@ -53,21 +54,21 @@ impl Drop for ContextData {
         for store in indexes {
             Arc::get_mut(store)
                 .expect("the registry must own the last store handle")
-                .release(&self.algebras);
+                .release(&self.managers);
         }
     }
 }
 
-/// One owned root reference to a predicate in a bound algebra.
+/// One owned root reference to a predicate in a bound manager.
 ///
 /// Cloning acquires a reference and dropping releases it. Both may enter the
 /// backend store, so within a selector they are subject to the store access
-/// rules of [`Algebra::refine`].
+/// rules of [`FunctionManager::refine`].
 #[must_use = "predicate operations return a new predicate"]
 #[derive(Debug)]
 pub struct Predicate {
     cx: Context,
-    algebra: AlgebraId,
+    manager: ManagerId,
     function: Function,
 }
 
@@ -78,18 +79,19 @@ impl Predicate {
         &self.cx
     }
 
-    /// The ID of the algebra interpreting this root.
+    /// The ID of the function manager interpreting this root.
     #[inline(always)]
-    pub fn algebra(&self) -> AlgebraId {
-        self.algebra
+    pub fn manager(&self) -> ManagerId {
+        self.manager
     }
 
     /// The borrowed root token, without acquiring a reference.
     ///
     /// Keep this predicate live while borrowing the token. To keep the token
     /// after dropping the predicate, retain its context, acquire a reference
-    /// with [`Algebra::inc_ref`], and release it with [`Algebra::dec_ref`] on
-    /// the same algebra before releasing the context.
+    /// with [`FunctionManager::inc_ref`], and release it with
+    /// [`FunctionManager::dec_ref`] on the same manager before releasing the
+    /// context.
     #[inline(always)]
     pub fn function(&self) -> Function {
         self.function
@@ -99,21 +101,22 @@ impl Predicate {
     ///
     /// # Panics
     ///
-    /// Panics if `value` does not encode a value of the algebra's scalar sort.
+    /// Panics if `value` does not encode a value of the function manager's
+    /// scalar sort.
     pub fn contains(&self, value: &[u64]) -> bool {
-        self.cx.resolve(self.algebra).evaluate(self.function, value) != 0
+        self.cx.resolve(self.manager).evaluate(self.function, value) != 0
     }
 
     /// The exact number of accepted scalar values, without enumerating them.
     pub fn count(&self) -> Count {
-        self.cx.resolve(self.algebra).count(self.function)
+        self.cx.resolve(self.manager).count(self.function)
     }
 
     #[inline(always)]
-    fn check_algebra(&self, other: &Self) {
+    fn check_manager(&self, other: &Self) {
         assert!(
-            self.algebra == other.algebra,
-            "operands must belong to the same algebra"
+            self.manager == other.manager,
+            "operands must belong to the same manager"
         );
     }
 
@@ -121,14 +124,14 @@ impl Predicate {
     ///
     /// # Panics
     ///
-    /// Panics if `other` belongs to a different algebra.
+    /// Panics if `other` belongs to a different function manager.
     pub fn apply(&self, op: BoolOp, other: &Self) -> Self {
-        self.check_algebra(other);
+        self.check_manager(other);
         let f = self
             .cx
-            .resolve(self.algebra)
+            .resolve(self.manager)
             .apply(op, self.function, other.function);
-        self.cx.adopt(self.algebra, f)
+        self.cx.adopt(self.manager, f)
     }
 
     /// The intersection with `other`.
@@ -158,13 +161,13 @@ impl Predicate {
         self.apply(BoolOp::AndNot, other)
     }
 
-    /// The complement within the algebra's scalar universe.
+    /// The complement within the function manager's scalar universe.
     pub fn not(&self) -> Self {
         let f = self
             .cx
-            .resolve(self.algebra)
+            .resolve(self.manager)
             .apply(BoolOp::AndNot, Function::TRUE, self.function);
-        self.cx.adopt(self.algebra, f)
+        self.cx.adopt(self.manager, f)
     }
 
     /// The predicate selecting `yes` where this predicate holds and `no`
@@ -172,36 +175,36 @@ impl Predicate {
     ///
     /// # Panics
     ///
-    /// Panics if either operand belongs to a different algebra.
+    /// Panics if either operand belongs to a different function manager.
     pub fn ite(&self, yes: &Self, no: &Self) -> Self {
-        self.check_algebra(yes);
-        self.check_algebra(no);
+        self.check_manager(yes);
+        self.check_manager(no);
         let f = self
             .cx
-            .resolve(self.algebra)
+            .resolve(self.manager)
             .ite(self.function, yes.function, no.function);
-        self.cx.adopt(self.algebra, f)
+        self.cx.adopt(self.manager, f)
     }
 }
 
 impl Clone for Predicate {
     fn clone(&self) -> Self {
-        self.cx.resolve(self.algebra).inc_ref(self.function);
-        self.cx.adopt(self.algebra, self.function)
+        self.cx.resolve(self.manager).inc_ref(self.function);
+        self.cx.adopt(self.manager, self.function)
     }
 }
 
 impl Drop for Predicate {
     fn drop(&mut self) {
-        self.cx.resolve(self.algebra).dec_ref(self.function);
+        self.cx.resolve(self.manager).dec_ref(self.function);
     }
 }
 
-/// A shared owner of logical sorts, backends, bound algebras, field bindings,
+/// A shared owner of logical sorts, backends, bound managers, field bindings,
 /// and native indexes.
 ///
 /// Clones address the same storage and compare equal. Backend registration
-/// and new bindings require exclusive access so algebra resolution stays a
+/// and new bindings require exclusive access so manager resolution stays a
 /// direct lookup during execution. Each live [`Predicate`], [`index::Index`],
 /// and [`index::IndexRoot`] shares its context.
 /// New bindings can be added whenever the context has a sole owner.
@@ -222,7 +225,7 @@ impl Context {
                 sorts: Sorts::default(),
                 fields: HashMap::new(),
                 indexes: Mutex::default(),
-                algebras: Vec::new(),
+                managers: Vec::new(),
                 bindings: Vec::new(),
                 backends: Vec::new(),
             }),
@@ -261,47 +264,48 @@ impl Context {
             .unwrap_or_else(|| panic!("backend {name:?} is not registered"))
     }
 
-    fn bound(&self, backend: usize, sort: ScalarSort) -> Option<AlgebraId> {
+    fn bound(&self, backend: usize, sort: ScalarSort) -> Option<ManagerId> {
         self.data
-            .algebras
+            .managers
             .iter()
             .zip(&self.data.bindings)
             .position(|(a, &b)| b == backend && a.sort() == sort)
-            .map(|index| AlgebraId {
+            .map(|index| ManagerId {
                 context: self.sorts().id(),
                 index,
             })
     }
 
-    /// The existing algebra of the named backend over `sort`, if bound.
+    /// The named backend's function manager ID for `sort`, if bound.
     ///
     /// # Panics
     ///
     /// Panics if the backend is unregistered.
-    pub fn algebra(&self, name: &str, sort: ScalarSort) -> Option<AlgebraId> {
+    pub fn manager(&self, name: &str, sort: ScalarSort) -> Option<ManagerId> {
         self.bound(self.backend(name), sort)
     }
 
-    /// Binds the named backend to `sort` or returns its existing algebra ID.
+    /// Binds the named backend to `sort` or returns its existing
+    /// function manager ID.
     ///
     /// # Panics
     ///
     /// Panics if the backend is unregistered, rejects `sort`, binds a
     /// different sort, or needs a new binding while the context is shared.
-    pub fn bind(&mut self, name: &str, sort: ScalarSort) -> AlgebraId {
+    pub fn bind(&mut self, name: &str, sort: ScalarSort) -> ManagerId {
         let backend = self.backend(name);
         if let Some(id) = self.bound(backend, sort) {
             return id;
         }
         let data = self.data_mut();
-        let alg = Arc::clone(&data.backends[backend].1)
+        let mgr = Arc::clone(&data.backends[backend].1)
             .bind(sort)
             .expect("backend must support the requested sort");
-        assert!(alg.sort() == sort, "backend bound a different scalar sort");
-        let index = data.algebras.len();
-        data.algebras.push(alg);
+        assert!(mgr.sort() == sort, "backend bound a different scalar sort");
+        let index = data.managers.len();
+        data.managers.push(mgr);
         data.bindings.push(backend);
-        AlgebraId {
+        ManagerId {
             context: data.sorts.id(),
             index,
         }
@@ -314,28 +318,28 @@ impl Context {
             .expect("field must project a scalar record member")
     }
 
-    /// The algebra bound to a scalar record member, if configured.
+    /// The function manager ID for a scalar record member, if configured.
     ///
     /// # Panics
     ///
     /// Panics if `accessor` belongs to another context or does not project a
     /// scalar record member.
-    pub fn field(&self, accessor: FuncDecl) -> Option<AlgebraId> {
+    pub fn field(&self, accessor: FuncDecl) -> Option<ManagerId> {
         self.field_sort(accessor);
         self.data.fields.get(&accessor).copied()
     }
 
     /// Binds a scalar record member to the named backend.
     ///
-    /// Repeating the same selection returns the original algebra, including
-    /// while the context is shared.
+    /// Repeating the same selection returns the original function manager ID,
+    /// including while the context is shared.
     ///
     /// # Panics
     ///
     /// Panics if the accessor is invalid as in [`Self::field`], the field is
     /// bound to another backend, the context is shared when binding a new
     /// field, or [`Self::bind`] rejects the backend or sort.
-    pub fn bind_field(&mut self, accessor: FuncDecl, name: &str) -> AlgebraId {
+    pub fn bind_field(&mut self, accessor: FuncDecl, name: &str) -> ManagerId {
         let sort = self.field_sort(accessor);
         if let Some(&id) = self.data.fields.get(&accessor) {
             let backend = self.data.bindings[id.index];
@@ -350,78 +354,78 @@ impl Context {
         id
     }
 
-    /// The bound algebra identified by `id`.
+    /// The bound manager identified by `id`.
     ///
     /// # Panics
     ///
     /// Panics if `id` belongs to another context.
     #[inline(always)]
-    pub fn resolve(&self, id: AlgebraId) -> &dyn Algebra {
+    pub fn resolve(&self, id: ManagerId) -> &dyn FunctionManager {
         assert!(
             id.context == self.data.sorts.id(),
-            "algebra belongs to another context"
+            "manager belongs to another context"
         );
-        self.data.algebras[id.index].as_ref()
+        self.data.managers[id.index].as_ref()
     }
 
-    /// The predicate adopting the owned reference to `function` in `algebra`.
-    fn adopt(&self, algebra: AlgebraId, function: Function) -> Predicate {
+    /// The predicate adopting the owned reference to `function` in `mgr`.
+    fn adopt(&self, mgr: ManagerId, function: Function) -> Predicate {
         Predicate {
             cx: self.clone(),
-            algebra,
+            manager: mgr,
             function,
         }
     }
 
-    /// The empty predicate over `algebra`.
+    /// The empty predicate over `mgr`.
     ///
     /// # Panics
     ///
-    /// Panics if `algebra` belongs to another context.
-    pub fn f(&self, algebra: AlgebraId) -> Predicate {
-        self.resolve(algebra);
-        self.adopt(algebra, Function::FALSE)
+    /// Panics if `mgr` belongs to another context.
+    pub fn f(&self, mgr: ManagerId) -> Predicate {
+        self.resolve(mgr);
+        self.adopt(mgr, Function::FALSE)
     }
 
-    /// The full predicate over `algebra`.
+    /// The full predicate over `mgr`.
     ///
     /// # Panics
     ///
-    /// Panics if `algebra` belongs to another context.
-    pub fn t(&self, algebra: AlgebraId) -> Predicate {
-        self.resolve(algebra);
-        self.adopt(algebra, Function::TRUE)
+    /// Panics if `mgr` belongs to another context.
+    pub fn t(&self, mgr: ManagerId) -> Predicate {
+        self.resolve(mgr);
+        self.adopt(mgr, Function::TRUE)
     }
 
     /// The predicate denoting exactly the sorted, distinct `values` packed as
-    /// in [`Algebra::set`].
+    /// in [`FunctionManager::set`].
     ///
     /// # Panics
     ///
-    /// Panics if `algebra` belongs to another context or [`Algebra::set`]
+    /// Panics if `mgr` belongs to another context or [`FunctionManager::set`]
     /// rejects `values`.
-    pub fn set(&self, algebra: AlgebraId, values: &[u64]) -> Predicate {
-        self.adopt(algebra, self.resolve(algebra).set(values))
+    pub fn set(&self, mgr: ManagerId, values: &[u64]) -> Predicate {
+        self.adopt(mgr, self.resolve(mgr).set(values))
     }
 
-    /// The predicate for the unsigned cut `x < bound` over `algebra`.
+    /// The predicate for the unsigned cut `x < bound` over `mgr`.
     ///
     /// # Panics
     ///
-    /// Panics if `algebra` belongs to another context or [`Algebra::lt`]
+    /// Panics if `mgr` belongs to another context or [`FunctionManager::lt`]
     /// rejects the bound or sort.
-    pub fn lt(&self, algebra: AlgebraId, bound: &[u64]) -> Predicate {
-        self.adopt(algebra, self.resolve(algebra).lt(bound))
+    pub fn lt(&self, mgr: ManagerId, bound: &[u64]) -> Predicate {
+        self.adopt(mgr, self.resolve(mgr).lt(bound))
     }
 
-    /// The predicate `(x & mask) == value` over `algebra`.
+    /// The predicate `(x & mask) == value` over `mgr`.
     ///
     /// # Panics
     ///
-    /// Panics if `algebra` belongs to another context or [`Algebra::masked_eq`]
-    /// rejects the bit test.
-    pub fn masked_eq(&self, algebra: AlgebraId, mask: &[u64], value: &[u64]) -> Predicate {
-        self.adopt(algebra, self.resolve(algebra).masked_eq(mask, value))
+    /// Panics if `mgr` belongs to another context or
+    /// [`FunctionManager::masked_eq`] rejects the bit test.
+    pub fn masked_eq(&self, mgr: ManagerId, mask: &[u64], value: &[u64]) -> Predicate {
+        self.adopt(mgr, self.resolve(mgr).masked_eq(mask, value))
     }
 }
 

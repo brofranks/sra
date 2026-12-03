@@ -8,7 +8,9 @@ use std::fmt::Debug;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::Arc;
 
-use sra::backend::{Algebra, Align, Backend, BoolOp, Function, Groups, MapSpec, Values, transfer};
+use sra::backend::{
+    Align, Backend, BoolOp, Function, FunctionManager, Groups, MapSpec, Values, transfer,
+};
 use sra::bdd::BddStore;
 use sra::scalar::ScalarSort;
 use sra::sparse::SparseStore;
@@ -365,7 +367,7 @@ fn an_unrepresentable_class_leaves_grouping_reusable() {
 
 // --- store-backed operations ----
 
-fn algebras(sort: ScalarSort, edges: usize) -> [Box<dyn Algebra>; 2] {
+fn managers(sort: ScalarSort, edges: usize) -> [Box<dyn FunctionManager>; 2] {
     let bdd = Arc::new(BddStore::with_capacity(16, edges, 1));
     let sparse = Arc::new(SparseStore::with_capacity(16, edges, 1));
     [bdd.bind(sort).unwrap(), sparse.bind(sort).unwrap()]
@@ -373,16 +375,16 @@ fn algebras(sort: ScalarSort, edges: usize) -> [Box<dyn Algebra>; 2] {
 
 #[test]
 fn batched_release_consumes_one_reference_per_entry() {
-    for alg in algebras(BV4, 32) {
-        let p = alg.set(&[1]);
-        let q = alg.set(&[2]);
-        alg.inc_ref(p);
-        alg.dec_refs(&[p, Function::TRUE, q, p, Function::FALSE]);
+    for mgr in managers(BV4, 32) {
+        let p = mgr.set(&[1]);
+        let q = mgr.set(&[2]);
+        mgr.inc_ref(p);
+        mgr.dec_refs(&[p, Function::TRUE, q, p, Function::FALSE]);
         // Probe both tokens before any allocation can reuse them.
         for f in [p, q] {
             rejects(
                 "cannot decrement an unreferenced or reclaimed DAG node",
-                || alg.dec_ref(f),
+                || mgr.dec_ref(f),
             );
         }
     }
@@ -391,44 +393,44 @@ fn batched_release_consumes_one_reference_per_entry() {
 #[test]
 #[cfg(debug_assertions)]
 fn conditionals_check_all_three_input_roots() {
-    for (alg, expected) in algebras(BV4, 32).into_iter().zip([
+    for (mgr, expected) in managers(BV4, 32).into_iter().zip([
         "cannot use an unreferenced BDD node",
         "cannot use an unreferenced sparse node",
     ]) {
-        let released = alg.set(&[1]);
-        alg.dec_ref(released);
+        let released = mgr.set(&[1]);
+        mgr.dec_ref(released);
         rejects(expected, || {
-            alg.ite(released, Function::TRUE, Function::TRUE)
+            mgr.ite(released, Function::TRUE, Function::TRUE)
         });
         rejects(expected, || {
-            alg.ite(Function::FALSE, released, Function::TRUE)
+            mgr.ite(Function::FALSE, released, Function::TRUE)
         });
         rejects(expected, || {
-            alg.ite(Function::TRUE, Function::FALSE, released)
+            mgr.ite(Function::TRUE, Function::FALSE, released)
         });
     }
 }
 
-fn quotient_inputs() -> [(Box<dyn Algebra>, Function); 2] {
-    algebras(BV4, 32).map(|alg| {
-        let f = alg.values(
+fn quotient_inputs() -> [(Box<dyn FunctionManager>, Function); 2] {
+    managers(BV4, 32).map(|mgr| {
+        let f = mgr.values(
             0,
             &[1, 3, 5],
             &[1, 2, 3],
             &mut Vec::new(),
             &mut Values::default(),
         );
-        (alg, f)
+        (mgr, f)
     })
 }
 
 #[test]
 fn quotient_merges_the_requested_classes() {
-    for (alg, f) in quotient_inputs() {
+    for (mgr, f) in quotient_inputs() {
         let mut scratch = Align::default();
         let classes = [0, 1, 0, 2];
-        let q = alg.quotient(f, &classes, &mut scratch);
-        let again = alg.quotient(f, &classes, &mut scratch);
+        let q = mgr.quotient(f, &classes, &mut scratch);
+        let again = mgr.quotient(f, &classes, &mut scratch);
         assert_eq!(again, q);
         for x in 0..16 {
             let expect = match x {
@@ -436,10 +438,10 @@ fn quotient_merges_the_requested_classes() {
                 5 => 2,
                 _ => 0,
             };
-            assert_eq!(alg.evaluate(again, &[x]), expect, "at {x}");
+            assert_eq!(mgr.evaluate(again, &[x]), expect, "at {x}");
         }
         for root in [f, q, again] {
-            alg.dec_ref(root);
+            mgr.dec_ref(root);
         }
     }
 }
@@ -448,7 +450,7 @@ fn quotient_merges_the_requested_classes() {
 #[cfg(debug_assertions)]
 fn quotient_rejects_invalid_class_maps() {
     let count = "quotient must merge input classes and leave at least two result classes";
-    for (alg, f) in quotient_inputs() {
+    for (mgr, f) in quotient_inputs() {
         let mut scratch = Align::default();
         for (classes, expect) in [
             (&[0, 0, 0, 0][..], count),
@@ -462,26 +464,26 @@ fn quotient_rejects_invalid_class_maps() {
                 "there must be one quotient class per input class",
             ),
         ] {
-            rejects(expect, || alg.quotient(f, classes, &mut scratch));
+            rejects(expect, || mgr.quotient(f, classes, &mut scratch));
         }
-        alg.dec_ref(f);
+        mgr.dec_ref(f);
     }
 }
 
 #[test]
 fn an_overlapping_default_labeled_case_is_rejected() {
-    for alg in algebras(BV4, 32) {
-        let a = alg.set(&[1, 2, 3]);
-        let b = alg.set(&[3, 4]);
+    for mgr in managers(BV4, 32) {
+        let a = mgr.set(&[1, 2, 3]);
+        let b = mgr.set(&[3, 4]);
         let mut labels = vec![77];
         for cases in [[(a, 0), (b, 1)], [(b, 1), (a, 0)]] {
             rejects("cases with different labels overlap", || {
-                alg.cases(0, &cases, &mut labels)
+                mgr.cases(0, &cases, &mut labels)
             });
             assert_eq!(labels, [77]);
         }
-        alg.dec_ref(a);
-        alg.dec_ref(b);
+        mgr.dec_ref(a);
+        mgr.dec_ref(b);
     }
 }
 
@@ -489,12 +491,12 @@ fn an_overlapping_default_labeled_case_is_rejected() {
 fn values_append_only_reachable_labels_after_the_prefix() {
     // The BDD store starts without edge slots, so interning the canonical
     // branch forces a retry after both labels have been appended.
-    for alg in algebras(ScalarSort::bool(), 0) {
+    for mgr in managers(ScalarSort::bool(), 0) {
         // Both keys are listed, so the default is unreachable.
         let mut labels = vec![77];
-        let f = alg.values(9, &[0, 1], &[10, 20], &mut labels, &mut Default::default());
+        let f = mgr.values(9, &[0, 1], &[10, 20], &mut labels, &mut Default::default());
         assert_eq!(labels, [77, 10, 20]);
-        assert_eq!([alg.evaluate(f, &[0]), alg.evaluate(f, &[1])], [0, 1]);
-        alg.dec_ref(f);
+        assert_eq!([mgr.evaluate(f, &[0]), mgr.evaluate(f, &[1])], [0, 1]);
+        mgr.dec_ref(f);
     }
 }

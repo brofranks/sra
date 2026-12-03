@@ -8,7 +8,7 @@ use std::sync::{Arc, Barrier};
 use std::thread;
 
 use super::{NeedGrowth, Node, SparseStore};
-use crate::backend::{Algebra, Align, Backend, BoolOp, Function, Refine, Values};
+use crate::backend::{Align, Backend, BoolOp, Function, FunctionManager, Refine, Values};
 use crate::scalar::ScalarSort;
 use crate::util::count::Count;
 use crate::util::dag;
@@ -44,30 +44,30 @@ fn tiny() -> Arc<SparseStore> {
 #[test]
 fn sets_cuts_and_counts_survive_growth() {
     let store = tiny();
-    let alg = bind(&store, BV6);
+    let mgr = bind(&store, BV6);
     let values: Vec<u64> = (0..12).map(|v| v * 3).collect();
     let before = epoch(&store);
-    let p = alg.set(&values);
+    let p = mgr.set(&values);
     assert!(
         epoch(&store) > before,
         "the set must retry after maintenance"
     );
-    assert_eq!(members(&*alg, p), values);
-    assert_eq!(alg.count(p), Count::from(12));
+    assert_eq!(members(&*mgr, p), values);
+    assert_eq!(mgr.count(p), Count::from(12));
     // Adjacent points coalesce into one run rather than one transition each.
-    let run = set(&*alg, 40..48);
-    assert_eq!(members(&*alg, run), (40..48).collect::<Vec<_>>());
-    let lt = alg.lt(&[12]);
-    assert_eq!(members(&*alg, lt), (0..12).collect::<Vec<_>>());
+    let run = set(&*mgr, 40..48);
+    assert_eq!(members(&*mgr, run), (40..48).collect::<Vec<_>>());
+    let lt = mgr.lt(&[12]);
+    assert_eq!(members(&*mgr, lt), (0..12).collect::<Vec<_>>());
     // The final run reaches the sort's exact boundary, which no transition
     // marks.
-    let ge = alg.apply(BoolOp::AndNot, Function::TRUE, lt);
-    assert_eq!(alg.count(ge), 64 - 12);
+    let ge = mgr.apply(BoolOp::AndNot, Function::TRUE, lt);
+    assert_eq!(mgr.count(ge), 64 - 12);
     // A cut at zero is the empty map, which is the constant rather than a run.
-    assert_eq!(alg.lt(&[0]), Function::FALSE);
-    assert_eq!(alg.set(&[]), Function::FALSE);
+    assert_eq!(mgr.lt(&[0]), Function::FALSE);
+    assert_eq!(mgr.set(&[]), Function::FALSE);
     for f in [p, run, lt, ge] {
-        alg.dec_ref(f);
+        mgr.dec_ref(f);
     }
 }
 
@@ -76,21 +76,21 @@ fn sets_cuts_and_counts_survive_growth() {
 #[test]
 fn trivial_conditionals_retain_the_selected_root_after_collection() {
     let store = tiny();
-    let alg = bind(&store, BV6);
-    let p = set(&*alg, [10, 20]);
-    let q = set(&*alg, (0..64).step_by(2));
+    let mgr = bind(&store, BV6);
+    let p = set(&*mgr, [10, 20]);
+    let q = set(&*mgr, (0..64).step_by(2));
     let results = [
-        alg.ite(Function::TRUE, p, q),
-        alg.ite(Function::FALSE, q, p),
-        alg.ite(q, p, p),
-        alg.ite(p, Function::TRUE, Function::FALSE),
+        mgr.ite(Function::TRUE, p, q),
+        mgr.ite(Function::FALSE, q, p),
+        mgr.ite(q, p, p),
+        mgr.ite(p, Function::TRUE, Function::FALSE),
     ];
-    alg.dec_ref(p);
-    alg.dec_ref(q);
+    mgr.dec_ref(p);
+    mgr.dec_ref(q);
     collect(&store);
     for f in results {
-        assert_eq!(members(&*alg, f), [10, 20]);
-        alg.dec_ref(f);
+        assert_eq!(members(&*mgr, f), [10, 20]);
+        mgr.dec_ref(f);
     }
 }
 
@@ -99,17 +99,17 @@ fn trivial_conditionals_retain_the_selected_root_after_collection() {
 #[test]
 fn alignment_appends_one_label_suffix_after_a_retry() {
     let store = Arc::new(SparseStore::with_capacity(8, 7, 1));
-    let alg = bind(&store, BV4);
-    let f = alg.set(&[1]);
-    let g = alg.set(&[3]);
+    let mgr = bind(&store, BV4);
+    let f = mgr.set(&[1]);
+    let g = mgr.set(&[3]);
     let mut labels = vec![(9, 9)];
     // Four words are live and the alignment needs four more.
     let before = epoch(&store);
-    let h = alg.align(f, g, &mut labels, &mut Align::default());
+    let h = mgr.align(f, g, &mut labels, &mut Align::default());
     assert!(epoch(&store) > before);
     assert_eq!(labels, [(9, 9), (0, 0), (1, 0), (0, 1)]);
     for f in [f, g, h] {
-        alg.dec_ref(f);
+        mgr.dec_ref(f);
     }
 }
 
@@ -118,17 +118,17 @@ fn alignment_appends_one_label_suffix_after_a_retry() {
 #[test]
 fn a_quotient_merges_classes_after_a_retry() {
     let store = Arc::new(SparseStore::with_capacity(8, 7, 1));
-    let alg = bind(&store, BV4);
-    let f = alg.values(0, &[1, 3], &[1, 2], &mut Vec::new(), &mut Values::default());
+    let mgr = bind(&store, BV4);
+    let f = mgr.values(0, &[1, 3], &[1, 2], &mut Vec::new(), &mut Values::default());
     // Four words are live and the quotient needs four more.
     let before = epoch(&store);
-    let q = alg.quotient(f, &[0, 1, 1], &mut Align::default());
+    let q = mgr.quotient(f, &[0, 1, 1], &mut Align::default());
     assert!(epoch(&store) > before);
     for x in 0..16 {
-        assert_eq!(alg.evaluate(q, &[x]), u32::from(x == 1 || x == 3), "at {x}");
+        assert_eq!(mgr.evaluate(q, &[x]), u32::from(x == 1 || x == 3), "at {x}");
     }
-    alg.dec_ref(f);
-    alg.dec_ref(q);
+    mgr.dec_ref(f);
+    mgr.dec_ref(q);
 }
 
 // --- cases -------------------------------------------------------------------
@@ -136,17 +136,17 @@ fn a_quotient_merges_classes_after_a_retry() {
 #[test]
 fn cases_append_one_label_suffix_after_a_retry() {
     let store = Arc::new(SparseStore::with_capacity(8, 7, 1));
-    let alg = bind(&store, BV4);
-    let a = alg.set(&[1]);
-    let b = alg.set(&[3]);
+    let mgr = bind(&store, BV4);
+    let a = mgr.set(&[1]);
+    let b = mgr.set(&[3]);
     let mut labels = vec![99];
     // The two retained inputs and their partition need eight edge words.
     let before = epoch(&store);
-    let f = alg.cases(0, &[(a, 4), (b, 5)], &mut labels);
+    let f = mgr.cases(0, &[(a, 4), (b, 5)], &mut labels);
     assert!(epoch(&store) > before);
     assert_eq!(labels, [99, 0, 4, 5]);
     for root in [a, b, f] {
-        alg.dec_ref(root);
+        mgr.dec_ref(root);
     }
 }
 
@@ -155,9 +155,9 @@ fn cases_append_one_label_suffix_after_a_retry() {
 #[test]
 fn point_labels_become_first_occurrence_classes_after_a_retry() {
     let store = tiny();
-    let alg = bind(&store, BV6);
+    let mgr = bind(&store, BV6);
     let before = epoch(&store);
-    let (f, labels) = parts(&*alg, 4, [7, 8, 7, 9]);
+    let (f, labels) = parts(&*mgr, 4, [7, 8, 7, 9]);
     assert!(epoch(&store) > before);
     assert_eq!(labels, [4, 7, 8, 9]);
     for x in 0..64 {
@@ -167,9 +167,9 @@ fn point_labels_become_first_occurrence_classes_after_a_retry() {
             40 => 3,
             _ => 0,
         };
-        assert_eq!(alg.evaluate(f, &[x]), expect, "at {x}");
+        assert_eq!(mgr.evaluate(f, &[x]), expect, "at {x}");
     }
-    alg.dec_ref(f);
+    mgr.dec_ref(f);
 }
 
 // --- refinement --------------------------------------------------------------
@@ -177,37 +177,37 @@ fn point_labels_become_first_occurrence_classes_after_a_retry() {
 #[test]
 fn breaking_before_build_leaves_cells_unpublished() {
     let store = Arc::new(SparseStore::with_capacity(4, 32, 1));
-    let alg = bind(&store, BV4);
-    let f = alg.set(&[1, 2]);
-    let p = alg.set(&[2, 3]);
+    let mgr = bind(&store, BV4);
+    let f = mgr.set(&[1, 2]);
+    let p = mgr.set(&[2, 3]);
     let mut scratch = Refine::default();
     // The retained roots and constants fill the node arena. Both cells would
     // require a new node.
     let before = epoch(&store);
-    let stopped = alg.refine(f, p, &mut scratch, &mut |_| true, &mut |_, _| {
+    let stopped = mgr.refine(f, p, &mut scratch, &mut |_| true, &mut |_, _| {
         ControlFlow::Break(())
     });
     assert!(stopped.is_break());
     assert_eq!(epoch(&store), before);
 
-    let stopped = alg.refine(f, p, &mut scratch, &mut |_| true, &mut |_, build| {
-        alg.dec_ref(build());
+    let stopped = mgr.refine(f, p, &mut scratch, &mut |_| true, &mut |_, build| {
+        mgr.dec_ref(build());
         ControlFlow::Break(())
     });
     assert!(stopped.is_break());
     assert!(epoch(&store) > before);
-    alg.dec_ref(f);
-    alg.dec_ref(p);
+    mgr.dec_ref(f);
+    mgr.dec_ref(p);
 }
 
 #[test]
 fn refinement_delivery_can_collect_and_reenter_the_store() {
     let store = tiny();
-    let alg = bind(&store, BV6);
-    let (f, _) = parts(&*alg, 0, [1, 2, 1, 3]);
-    let p = set(&*alg, [10, 20, 25, 30]);
+    let mgr = bind(&store, BV6);
+    let (f, _) = parts(&*mgr, 0, [1, 2, 1, 3]);
+    let p = set(&*mgr, [10, 20, 25, 30]);
     let mut seen = Vec::new();
-    let result = alg.refine(
+    let result = mgr.refine(
         f,
         p,
         &mut Refine::default(),
@@ -216,10 +216,10 @@ fn refinement_delivery_can_collect_and_reenter_the_store() {
             collect(&store);
             let a = build();
             let b = build();
-            alg.dec_ref(a);
+            mgr.dec_ref(a);
             collect(&store);
             let mut nested = Vec::new();
-            let nested_result = alg.refine(
+            let nested_result = mgr.refine(
                 f,
                 b,
                 &mut Refine::default(),
@@ -227,23 +227,23 @@ fn refinement_delivery_can_collect_and_reenter_the_store() {
                 &mut |inner, make| {
                     let selected = make();
                     nested.push(inner);
-                    assert_eq!(members(&*alg, selected), members(&*alg, b));
-                    alg.dec_ref(selected);
+                    assert_eq!(members(&*mgr, selected), members(&*mgr, b));
+                    mgr.dec_ref(selected);
                     ControlFlow::Continue(())
                 },
             );
             assert!(nested_result.is_continue());
             assert_eq!(nested, [class]);
-            seen.push((class, members(&*alg, b)));
-            alg.dec_ref(b);
+            seen.push((class, members(&*mgr, b)));
+            mgr.dec_ref(b);
             ControlFlow::Continue(())
         },
     );
     assert!(result.is_continue());
     seen.sort();
     assert_eq!(seen, [(0, vec![25]), (1, vec![10, 30]), (2, vec![20])]);
-    alg.dec_ref(f);
-    alg.dec_ref(p);
+    mgr.dec_ref(f);
+    mgr.dec_ref(p);
 }
 
 // --- collection and concurrency ----------------------------------------------
@@ -251,13 +251,13 @@ fn refinement_delivery_can_collect_and_reenter_the_store() {
 #[test]
 fn retained_roots_and_member_cursors_survive_collection() {
     let store = tiny();
-    let alg = bind(&store, ScalarSort::bv(12));
-    let p = set(&*alg, [1, 65, 129, 2049, 4095]);
-    alg.inc_ref(p);
-    let mut cursor = alg.members(p);
-    let mut suspended = alg.members(p);
-    alg.dec_ref(p);
-    alg.dec_ref(p);
+    let mgr = bind(&store, ScalarSort::bv(12));
+    let p = set(&*mgr, [1, 65, 129, 2049, 4095]);
+    mgr.inc_ref(p);
+    let mut cursor = mgr.members(p);
+    let mut suspended = mgr.members(p);
+    mgr.dec_ref(p);
+    mgr.dec_ref(p);
     assert_eq!(suspended.next().unwrap(), [1]);
     drop(suspended);
     assert_eq!(cursor.next().unwrap(), [1]);
@@ -270,27 +270,27 @@ fn retained_roots_and_member_cursors_survive_collection() {
     drop(cursor);
     collect(&store);
     assert!(store.shared.read(store.threads).get(p).is_none());
-    assert_eq!(alg.evaluate(Function::FALSE, &[0]), 0);
-    assert_eq!(alg.evaluate(Function::TRUE, &[4095]), 1);
+    assert_eq!(mgr.evaluate(Function::FALSE, &[0]), 0);
+    assert_eq!(mgr.evaluate(Function::TRUE, &[4095]), 1);
 }
 
 #[test]
 fn concurrent_operations_preserve_canonical_roots_across_collection() {
     let store = Arc::new(SparseStore::with_capacity(2, 0, 2));
-    let alg = bind(&store, BV6);
+    let mgr = bind(&store, BV6);
     let barrier = Barrier::new(4);
     let roots = thread::scope(|scope| {
         let workers: Vec<_> = (0..4)
             .map(|_| {
-                let alg = &*alg;
+                let mgr = &*mgr;
                 let barrier = &barrier;
                 scope.spawn(move || {
                     barrier.wait();
-                    let a = set(alg, (0..64).filter(|x| x & 1 != 0));
-                    let b = set(alg, (0..64).filter(|x| x & 16 != 0));
-                    let roots: Vec<_> = (0..8).map(|_| alg.apply(BoolOp::Xor, a, b)).collect();
-                    alg.dec_ref(a);
-                    alg.dec_ref(b);
+                    let a = set(mgr, (0..64).filter(|x| x & 1 != 0));
+                    let b = set(mgr, (0..64).filter(|x| x & 16 != 0));
+                    let roots: Vec<_> = (0..8).map(|_| mgr.apply(BoolOp::Xor, a, b)).collect();
+                    mgr.dec_ref(a);
+                    mgr.dec_ref(b);
                     roots
                 })
             })
@@ -304,9 +304,9 @@ fn concurrent_operations_preserve_canonical_roots_across_collection() {
     for &root in &roots {
         assert_eq!(root, roots[0]);
         for x in [0, 1, 16, 17, 62, 63] {
-            assert_eq!(holds(&*alg, root, x), (x & 1 != 0) != (x & 16 != 0));
+            assert_eq!(holds(&*mgr, root, x), (x & 1 != 0) != (x & 16 != 0));
         }
-        alg.dec_ref(root);
+        mgr.dec_ref(root);
     }
     collect(&store);
     assert!(store.shared.read(store.threads).get(roots[0]).is_none());

@@ -1,6 +1,7 @@
 //! Exact predicates and partitions over scalar fields.
 //!
-//! A store exposes its [`Algebra`] for a scalar sort through [`Backend::bind`].
+//! A store binds a [`FunctionManager`] to a scalar sort through
+//! [`Backend::bind`].
 //! Callers retain the [`Function`] roots they need and use them through any
 //! binding to the same store and sort.
 
@@ -20,10 +21,10 @@ idx! {
     /// Predicates return 0 or 1. Partitions number their classes from zero in
     /// order of first appearance during the store's traversal.
     ///
-    /// Any [`Algebra`] for the same store and sort can use a live root. Within
-    /// that store and sort, equal live tokens denote equal maps. A backend may
-    /// give equal maps distinct tokens, so fixed-point checks compare the maps
-    /// themselves. Callers track each token's role and ownership. Copying a
+    /// Any [`FunctionManager`] for the same store and sort can use a live root.
+    /// Within that store and sort, equal live tokens denote equal maps. A backend
+    /// may give equal maps distinct tokens, so fixed-point checks compare the
+    /// maps themselves. Callers track each token's role and ownership. Copying a
     /// token acquires no reference.
     pub struct Function;
 }
@@ -341,7 +342,7 @@ impl Groups {
     }
 }
 
-/// Caller-owned working memory for [`Algebra::refine`].
+/// Caller-owned working memory for [`FunctionManager::refine`].
 ///
 /// A delivered cell may start a nested refinement, so callers keep one `Refine`
 /// per nesting level and reuse it across sibling calls.
@@ -357,7 +358,7 @@ pub struct Refine {
     pub memo: Map<(Function, Function), Function>,
 }
 
-/// Caller-owned working memory for [`Algebra::values`].
+/// Caller-owned working memory for [`FunctionManager::values`].
 #[derive(Debug, Default)]
 pub struct Values {
     /// The point assignment as encoded transition words, relabeled in place.
@@ -368,8 +369,8 @@ pub struct Values {
     pub classes: Map<u32, u32>,
 }
 
-/// Caller-owned working memory for [`Algebra::align`] and
-/// [`Algebra::quotient`].
+/// Caller-owned working memory for [`FunctionManager::align`] and
+/// [`FunctionManager::quotient`].
 #[derive(Debug, Default)]
 pub struct Align {
     /// The result map as encoded transition words.
@@ -406,7 +407,7 @@ pub fn check_quotient(classes: &[u32]) {
     );
 }
 
-/// A cursor over a predicate's members, as returned by [`Algebra::members`].
+/// The cursor returned by [`FunctionManager::members`] for a predicate.
 pub trait Cursor {
     /// Lends the next distinct member in unsigned numeric order,
     /// or returns `None` at exhaustion.
@@ -420,8 +421,8 @@ pub trait Cursor {
 /// whose image `holds`.
 ///
 /// Returns the images when `image`, otherwise the members, packed as for
-/// [`Algebra::set`]. Calls `holds` in cursor order for every member with a
-/// defined image, including repeated images. The cursor is exhausted.
+/// [`FunctionManager::set`]. Calls `holds` in cursor order for every member
+/// with a defined image, including repeated images. The cursor is exhausted.
 ///
 /// # Panics
 ///
@@ -472,7 +473,7 @@ pub trait Backend: Send + Sync {
     ///
     /// Bindings to one store and sort share roots. Individual operations may
     /// still reject a sort, as each documents.
-    fn bind(self: Arc<Self>, sort: ScalarSort) -> Option<Box<dyn Algebra>>;
+    fn bind(self: Arc<Self>, sort: ScalarSort) -> Option<Box<dyn FunctionManager>>;
 }
 
 /// The object-safe interface for exact predicate and partition operations
@@ -483,8 +484,8 @@ pub trait Backend: Send + Sync {
 /// and sort and return one owned reference per output root. Empty and full
 /// predicate results use the [`Function`] constants. Results are exact:
 /// labels and class pairs are only those reached, and cells are nonempty.
-pub trait Algebra: Send + Sync {
-    /// The scalar sort of this algebra.
+pub trait FunctionManager: Send + Sync {
+    /// The scalar sort of this function manager.
     fn sort(&self) -> ScalarSort;
 
     /// Acquires one external reference to a live root in this store.
@@ -532,7 +533,7 @@ pub trait Algebra: Send + Sync {
     ///
     /// Panics if `values` breaks this packing, as
     /// [`check_packed`](crate::scalar::check_packed) checks.
-    #[must_use = "release the returned root with `Algebra::dec_ref`"]
+    #[must_use = "release the returned root with `FunctionManager::dec_ref`"]
     fn set(&self, values: &[u64]) -> Function;
 
     /// Returns the predicate for the unsigned cut `x < bound`.
@@ -541,12 +542,12 @@ pub trait Algebra: Send + Sync {
     ///
     /// Panics if the sort is a symbol sort, which has no numeric ordering, or
     /// `bound` is outside the sort.
-    #[must_use = "release the returned root with `Algebra::dec_ref`"]
+    #[must_use = "release the returned root with `FunctionManager::dec_ref`"]
     fn lt(&self, bound: &[u64]) -> Function;
 
     /// Returns the predicate `op(left, right)`, where `AndNot` is `left` minus
     /// `right`.
-    #[must_use = "release the returned root with `Algebra::dec_ref`"]
+    #[must_use = "release the returned root with `FunctionManager::dec_ref`"]
     fn apply(&self, op: BoolOp, left: Function, right: Function) -> Function;
 
     /// Returns the predicate `(x & mask) == value`.
@@ -556,7 +557,7 @@ pub trait Algebra: Send + Sync {
     /// Panics if the sort is a symbol sort, `mask` or `value` is outside the sort,
     /// `value` has a bit outside `mask`, or the backend has no symbolic bit tests,
     /// as by default.
-    #[must_use = "release the returned root with `Algebra::dec_ref`"]
+    #[must_use = "release the returned root with `FunctionManager::dec_ref`"]
     fn masked_eq(&self, _mask: &[u64], _value: &[u64]) -> Function {
         panic!("this backend cannot construct masked bit predicates")
     }
@@ -571,7 +572,7 @@ pub trait Algebra: Send + Sync {
     /// its kind.
     /// Panics if an invoked [`MapSpec::Rust`] callback returns `true` with an
     /// output outside the bound sort.
-    #[must_use = "release the returned root with `Algebra::dec_ref`"]
+    #[must_use = "release the returned root with `FunctionManager::dec_ref`"]
     fn image(&self, map: &MapSpec, p: Function, q: Function) -> Function;
 
     /// Returns the preimage `{ x in p | f(x) in q }` of `q` under `map`.
@@ -579,11 +580,11 @@ pub trait Algebra: Send + Sync {
     /// # Panics
     ///
     /// Panics as [`Self::image`] does.
-    #[must_use = "release the returned root with `Algebra::dec_ref`"]
+    #[must_use = "release the returned root with `FunctionManager::dec_ref`"]
     fn preimage(&self, map: &MapSpec, p: Function, q: Function) -> Function;
 
     /// Returns the predicate `condition(x) ? yes(x) : no(x)`.
-    #[must_use = "release the returned root with `Algebra::dec_ref`"]
+    #[must_use = "release the returned root with `FunctionManager::dec_ref`"]
     fn ite(&self, condition: Function, yes: Function, no: Function) -> Function;
 
     /// Returns the partition `h` aligning `left` and `right`.
@@ -592,7 +593,7 @@ pub trait Algebra: Send + Sync {
     /// `labels[start + h(x)] == (left(x), right(x))` with `start` the original
     /// length. Inputs are distinct nontrivial partitions; callers handle the
     /// identical and trivial cases.
-    #[must_use = "release the returned root with `Algebra::dec_ref`"]
+    #[must_use = "release the returned root with `FunctionManager::dec_ref`"]
     fn align(
         &self,
         left: Function,
@@ -606,7 +607,7 @@ pub trait Algebra: Send + Sync {
     /// Entry `classes[i]` is the output class of input class `i`, so `[0, 1, 0]`
     /// merges classes 0 and 2. Outputs number in order of first appearance.
     /// The caller passes a proper coarsening with at least two result classes.
-    #[must_use = "release the returned root with `Algebra::dec_ref`"]
+    #[must_use = "release the returned root with `FunctionManager::dec_ref`"]
     fn quotient(&self, f: Function, classes: &[u32], scratch: &mut Align) -> Function;
 
     /// Returns the partition grouping values by case label, with `default`
@@ -619,7 +620,7 @@ pub trait Algebra: Send + Sync {
     ///
     /// Panics if overlapping predicates carry different labels, leaving
     /// `labels` unchanged.
-    #[must_use = "release the returned root with `Algebra::dec_ref`"]
+    #[must_use = "release the returned root with `FunctionManager::dec_ref`"]
     fn cases(&self, default: u32, cases: &[(Function, u32)], labels: &mut Vec<u32>) -> Function;
 
     /// Returns the partition grouping keys by `case_labels`, with `default`
@@ -632,7 +633,7 @@ pub trait Algebra: Send + Sync {
     ///
     /// Panics if the keys break the packing or the label count differs from
     /// the number of keys.
-    #[must_use = "release the returned root with `Algebra::dec_ref`"]
+    #[must_use = "release the returned root with `FunctionManager::dec_ref`"]
     fn values(
         &self,
         default: u32,

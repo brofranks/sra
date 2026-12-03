@@ -33,7 +33,7 @@ fn rejects(expected: &str, run: impl FnOnce()) {
 // --- explicit layouts ----
 
 #[test]
-fn explicit_layouts_check_each_selected_algebra_and_the_slice_bounds() {
+fn explicit_layouts_check_each_selected_manager_and_the_slice_bounds() {
     let mut cx = tiny();
     let s = cx.sorts();
     let (a, b, flag, bit) = (s.bv(4), s.bv(8), s.bool(), s.bv(1));
@@ -41,7 +41,7 @@ fn explicit_layouts_check_each_selected_algebra_and_the_slice_bounds() {
     let narrow = cx.bind("bdd", a.scalar());
     let wide = cx.bind("bdd", b.scalar());
     let bv1 = cx.bind("sparse", bit.scalar());
-    let mismatch = "row algebra must match its logical scalar sort";
+    let mismatch = "row manager must match its logical scalar sort";
     rejects(mismatch, || {
         Row::new(&cx, a, Arc::from([wide]), 0);
     });
@@ -59,7 +59,7 @@ fn explicit_layouts_check_each_selected_algebra_and_the_slice_bounds() {
         Row::new(&cx, cx.sorts().unit(), Arc::from([]), usize::MAX);
     });
     let foreign = tiny().bind("bdd", b.scalar());
-    rejects("algebra belongs to another context", || {
+    rejects("manager belongs to another context", || {
         Row::new(&cx, pair, Arc::from([narrow, foreign]), 0);
     });
 }
@@ -76,26 +76,26 @@ fn nested_members_share_the_selected_slice_including_empty_members() {
     let bdd = cx.bind("bdd", a.scalar());
     let layout: Arc<[_]> = [sparse, bdd, sparse, sparse].into();
     let row = Row::new(&cx, p, layout.clone(), 1);
-    assert_eq!(row.algebras(), [bdd, sparse, sparse]);
+    assert_eq!(row.managers(), [bdd, sparse, sparse]);
     let parts: Vec<_> = row.members(&cx).collect();
     assert_eq!(
         parts.iter().map(Row::sort).collect::<Vec<_>>(),
         [a, r, empty]
     );
-    assert!(std::ptr::eq(parts[1].algebras(), &layout[2..]));
-    assert!(std::ptr::eq(parts[2].algebras(), &layout[4..]));
+    assert!(std::ptr::eq(parts[1].managers(), &layout[2..]));
+    assert!(std::ptr::eq(parts[2].managers(), &layout[4..]));
     let reordered = Row::product(&cx, &[&parts[1], &parts[0], &parts[2]]);
     assert_eq!(reordered.sort(), cx.sorts().product([r, a, empty]));
-    assert_eq!(reordered.algebras(), [sparse, sparse, bdd]);
+    assert_eq!(reordered.managers(), [sparse, sparse, bdd]);
     let mut members = parts[1].members(&cx);
     assert_eq!(members.len(), 3);
     assert_eq!(members.next().unwrap().sort(), empty);
     assert!(std::ptr::eq(
-        members.next().unwrap().algebras(),
+        members.next().unwrap().managers(),
         &layout[2..3]
     ));
     assert!(std::ptr::eq(
-        members.next().unwrap().algebras(),
+        members.next().unwrap().managers(),
         &layout[3..4]
     ));
     assert_eq!(members.len(), 0);
@@ -117,18 +117,18 @@ fn binding_one_accessor_leaves_its_sibling_available_for_configuration() {
     let first = Row::bind(&mut cx, src);
     let sparse = cx.bind("sparse", a.scalar());
     assert_eq!(first.sort(), a);
-    assert_eq!(first.algebras(), [sparse]);
+    assert_eq!(first.managers(), [sparse]);
     assert_eq!(cx.field(dst), None);
 
     let shared = cx.clone();
     rejects("row field must be bound", || {
         Row::of(&shared, pair);
     });
-    // The sparse algebra was created through a named field. Anonymous
+    // The sparse function manager was created through a named field. Anonymous
     // occurrences can already use it while setup is closed.
-    assert_eq!(Row::of(&shared, a).algebras(), [sparse]);
-    assert_eq!(Row::bind(&mut cx, a).algebras(), [sparse]);
-    assert_eq!(Row::of(&shared, projection).algebras(), [sparse]);
+    assert_eq!(Row::of(&shared, a).managers(), [sparse]);
+    assert_eq!(Row::bind(&mut cx, a).managers(), [sparse]);
+    assert_eq!(Row::of(&shared, projection).managers(), [sparse]);
     assert_eq!(cx.field(dst), None);
     drop(shared);
 
@@ -136,13 +136,13 @@ fn binding_one_accessor_leaves_its_sibling_available_for_configuration() {
     let shared = cx.clone();
     let mut row = Row::bind(&mut cx, ctor);
     assert_eq!(row.sort(), pair);
-    assert_eq!(row.algebras(), [sparse, bdd]);
-    assert_eq!(Row::of(&shared, pair).algebras(), row.algebras());
-    assert_eq!(Row::of(&shared, dst).algebras(), [bdd]);
+    assert_eq!(row.managers(), [sparse, bdd]);
+    assert_eq!(Row::of(&shared, pair).managers(), row.managers());
+    assert_eq!(Row::of(&shared, dst).managers(), [bdd]);
     row.coerce(&shared, args);
     assert_eq!(row.sort(), args);
-    assert_eq!(row.algebras(), [sparse, bdd]);
-    assert_eq!(Row::of(&shared, args).algebras(), [sparse, sparse]);
+    assert_eq!(row.managers(), [sparse, bdd]);
+    assert_eq!(Row::of(&shared, args).managers(), [sparse, sparse]);
     row.coerce(&shared, pair);
     assert_eq!(row.sort(), pair);
 }
@@ -162,11 +162,11 @@ fn aggregate_projections_bind_only_the_nested_leaves() {
     let row = Row::bind(&mut cx, part);
     let sparse = cx.bind("sparse", a.scalar());
     assert_eq!(row.sort(), group);
-    assert_eq!(row.algebras(), [bdd, sparse]);
+    assert_eq!(row.managers(), [bdd, sparse]);
     assert_eq!(cx.field(y), None);
     let whole = Row::bind(&mut cx, outer);
-    assert_eq!(whole.algebras(), [bdd, sparse, sparse]);
-    assert_eq!(Row::of(&cx, part).algebras(), row.algebras());
+    assert_eq!(whole.managers(), [bdd, sparse, sparse]);
+    assert_eq!(Row::of(&cx, part).managers(), row.managers());
 }
 
 #[test]
@@ -178,8 +178,8 @@ fn fully_configured_rows_need_only_the_selected_backend() {
     let r = s.record("R", &[("v", a)]);
     let field = s.project(r, 0);
     let id = cx.bind_field(field, "custom");
-    assert_eq!(Row::bind(&mut cx, r).algebras(), [id]);
-    assert_eq!(Row::of(&cx, r).algebras(), [id]);
+    assert_eq!(Row::bind(&mut cx, r).managers(), [id]);
+    assert_eq!(Row::of(&cx, r).managers(), [id]);
     rejects("backend \"sparse\" is not registered", || {
         Row::bind(&mut cx, a);
     });
@@ -192,7 +192,7 @@ fn lookup_of_an_unbound_anonymous_scalar_is_rejected() {
     rejects("row field must be bound", || {
         Row::of(&cx, a);
     });
-    assert_eq!(cx.algebra("sparse", a.scalar()), None);
+    assert_eq!(cx.manager("sparse", a.scalar()), None);
 }
 
 // --- products and coercion ----
@@ -208,10 +208,10 @@ fn products_use_the_member_layouts_and_preserve_nominal_symbol_sorts() {
     let e = Row::bind(&mut cx, empty);
     let mut a = Row::bind(&mut cx, x);
     let b = Row::bind(&mut cx, y);
-    assert_eq!(a.algebras(), b.algebras());
+    assert_eq!(a.managers(), b.managers());
     let ab = Row::product(&cx, &[&unit, &a, &b, &e]);
     assert_eq!(ab.sort(), args);
-    assert_eq!(ab.algebras(), [a.algebras()[0], b.algebras()[0]]);
+    assert_eq!(ab.managers(), [a.managers()[0], b.managers()[0]]);
     rejects("coercion requires", || {
         a.coerce(&cx, y);
     });
@@ -356,7 +356,7 @@ impl IntoRow for Misplaced {
 fn a_predicate_inside_a_scalar_is_rejected() {
     let mut cx = tiny();
     let r = bv(&mut cx, 70);
-    let p = cx.set(r.algebras()[0], &[1, 0]);
+    let p = cx.set(r.managers()[0], &[1, 0]);
     symbolic(&cx, &r, Misplaced(p));
 }
 
@@ -376,7 +376,7 @@ impl IntoRow for Dangling {
 fn a_predicate_past_the_row_is_rejected() {
     let mut cx = tiny();
     let r = bv(&mut cx, 4);
-    let p = cx.set(r.algebras()[0], &[1]);
+    let p = cx.set(r.managers()[0], &[1]);
     symbolic(&cx, &r, Dangling(p));
 }
 
@@ -391,10 +391,10 @@ impl IntoRow for Direct {
 }
 
 #[test]
-#[should_panic(expected = "predicate uses an incompatible algebra")]
+#[should_panic(expected = "predicate uses an incompatible manager")]
 fn a_direct_predicate_over_another_column_is_rejected() {
     let mut cx = tiny();
-    let c = bv(&mut cx, 8).algebras()[0];
+    let c = bv(&mut cx, 8).managers()[0];
     let r = bv(&mut cx, 4);
     let p = cx.set(c, &[1]);
     symbolic(&cx, &r, Direct(p));
@@ -404,7 +404,7 @@ fn a_direct_predicate_over_another_column_is_rejected() {
 #[should_panic(expected = "predicate belongs to another context")]
 fn a_direct_predicate_of_another_context_is_rejected() {
     let mut other = tiny();
-    let c = bv(&mut other, 4).algebras()[0];
+    let c = bv(&mut other, 4).managers()[0];
     let p = other.set(c, &[1]);
     let mut cx = tiny();
     let r = bv(&mut cx, 4);
@@ -512,7 +512,7 @@ fn a_boolean_literal_without_the_boolean_sort_is_rejected() {
 #[test]
 fn predicate_slices_and_arrays_fill_rows() {
     let mut cx = tiny();
-    let c = bv(&mut cx, 4).algebras()[0];
+    let c = bv(&mut cx, 4).managers()[0];
     let sort = cx.sorts().product([cx.sorts().bv(4), cx.sorts().bv(4)]);
     let pair = Row::bind(&mut cx, sort);
     let t = cx
@@ -567,7 +567,7 @@ fn empty_predicate_groups_pack_before_between_and_after_members() {
     assert_eq!(words(&cx, &mixed, (predicates, 7_u8)), [7]);
     // A nonempty slice, like a scalar, needs a unit for an empty record on
     // either side, but spans one between its columns.
-    let c = r.algebras()[0];
+    let c = r.managers()[0];
     let p = cx.set(c, &[1]);
     let sort = cx.sorts().product([r.sort(), empty]);
     let trailing = Row::bind(&mut cx, sort);
@@ -590,7 +590,7 @@ fn empty_predicate_groups_pack_before_between_and_after_members() {
 #[should_panic(expected = "row arguments must match the destination members")]
 fn a_predicate_slice_across_a_member_is_rejected() {
     let mut cx = tiny();
-    let c = bv(&mut cx, 4).algebras()[0];
+    let c = bv(&mut cx, 4).managers()[0];
     let t = cx
         .sorts()
         .record("T", &[("a", cx.sorts().bv(4)), ("b", cx.sorts().bv(4))]);
@@ -604,7 +604,7 @@ fn a_predicate_slice_across_a_member_is_rejected() {
 #[should_panic(expected = "predicate row has the wrong column count")]
 fn a_short_predicate_row_is_rejected() {
     let mut cx = tiny();
-    let c = bv(&mut cx, 4).algebras()[0];
+    let c = bv(&mut cx, 4).managers()[0];
     let a = cx.set(c, &[1]);
     let sort = cx.sorts().product([cx.sorts().bv(4), cx.sorts().bv(4)]);
     let pair = Row::bind(&mut cx, sort);
@@ -616,15 +616,15 @@ fn a_short_predicate_row_is_rejected() {
 fn a_predicate_in_a_ground_sink_is_rejected() {
     let mut cx = tiny();
     let r = bv(&mut cx, 4);
-    let a = cx.set(r.algebras()[0], &[1]);
+    let a = cx.set(r.managers()[0], &[1]);
     words(&cx, &r, &a);
 }
 
 #[test]
-#[should_panic(expected = "predicate uses an incompatible algebra")]
+#[should_panic(expected = "predicate uses an incompatible manager")]
 fn a_predicate_over_another_column_is_rejected() {
     let mut cx = tiny();
-    let c = bv(&mut cx, 4).algebras()[0];
+    let c = bv(&mut cx, 4).managers()[0];
     let r = bv(&mut cx, 8);
     let a = cx.set(c, &[1]);
     symbolic(&cx, &r, &a);
@@ -634,7 +634,7 @@ fn a_predicate_over_another_column_is_rejected() {
 #[should_panic(expected = "predicate belongs to another context")]
 fn a_predicate_of_another_context_is_rejected() {
     let mut other = tiny();
-    let c = bv(&mut other, 4).algebras()[0];
+    let c = bv(&mut other, 4).managers()[0];
     let a = other.set(c, &[1]);
     let mut cx = tiny();
     let r = bv(&mut cx, 4);
@@ -651,12 +651,12 @@ fn predicate_adapters_check_the_binding_before_writing() {
     let view = RowRef {
         cx: &cx,
         sort: row.sort(),
-        algebras: row.algebras(),
+        managers: row.managers(),
         members: &[],
     };
     for (p, message) in [
-        (cx.set(wide.algebras()[0], &[1]), "incompatible algebra"),
-        (other.set(foreign.algebras()[0], &[1]), "another context"),
+        (cx.set(wide.managers()[0], &[1]), "incompatible manager"),
+        (other.set(foreign.managers()[0], &[1]), "another context"),
     ] {
         let mut out = Symbolic::default();
         rejects(message, || p.append(view, &mut out));
@@ -670,7 +670,7 @@ fn successive_appends_preserve_words_and_predicates() {
     let mut cx = tiny();
     let wide = bv(&mut cx, 70);
     let narrow = bv(&mut cx, 4);
-    let p = cx.set(wide.algebras()[0], &[1, 0]);
+    let p = cx.set(wide.managers()[0], &[1, 0]);
     let mut out = Symbolic::default();
     row::append(&cx, &p, &wide, &mut out);
     row::append(&cx, 7_u8, &narrow, &mut out);
@@ -681,7 +681,7 @@ fn successive_appends_preserve_words_and_predicates() {
         [0, 3]
     );
     for (_, q) in &out.predicates {
-        assert_eq!(q.algebra(), p.algebra());
+        assert_eq!(q.manager(), p.manager());
         assert_eq!(q.function(), p.function());
     }
 }
@@ -703,7 +703,7 @@ fn every_new_predicate_offset_is_checked_after_a_prefix() {
     let n = cx.sorts().bv(4);
     let sort = cx.sorts().product([n, n]);
     let pair = Row::bind(&mut cx, sort);
-    let p = cx.set(pair.algebras()[0], &[1]);
+    let p = cx.set(pair.managers()[0], &[1]);
     // Before the prefix boundary, duplicated, descending, and past the row.
     for (offsets, message) in [
         ([0, 2], "predicate must start at a scalar boundary"),
@@ -861,7 +861,7 @@ fn record_fields_require_complete_spans_directly_and_when_nested() {
             let c = cx.bind(backend, bits.scalar());
             // Whole-field predicate arrays use the field's actual backend.
             let replace = |row: Row| {
-                let mut layout = row.algebras().to_vec();
+                let mut layout = row.managers().to_vec();
                 layout[0] = c;
                 Row::new(&cx, row.sort(), layout.into(), 0)
             };
@@ -1046,7 +1046,7 @@ fn nested_groups_infer_spans_from_record_members() {
     // A predicate slice reports its own length as its arity.
     let sort = cx.sorts().product([n, n, n]);
     let s = Row::bind(&mut cx, sort);
-    let p = cx.set(s.algebras()[0], &[1, 2]);
+    let p = cx.set(s.managers()[0], &[1, 2]);
     assert_eq!(
         symbolic(&cx, &s, (&[p.clone(), p][..], 9_u8)),
         (vec![0, 0, 9], vec![0, 1])

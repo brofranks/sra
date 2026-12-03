@@ -34,12 +34,12 @@ fn bv(cx: &mut Context, w: u32) -> Row {
 
 /// Small native arenas exercise collection during relation operations.
 fn new_set(cx: &Context, row: Row) -> Rel {
-    Index::with_capacity(cx, row.algebras(), 8, 16);
+    Index::with_capacity(cx, row.managers(), 8, 16);
     Rel::new_set(cx, row)
 }
 
 fn binary_rel(cx: &Context, domain: Row, range: Row) -> Rel {
-    Index::with_capacity(cx, Row::product(cx, &[&domain, &range]).algebras(), 8, 16);
+    Index::with_capacity(cx, Row::product(cx, &[&domain, &range]).managers(), 8, 16);
     Rel::new(cx, domain, range)
 }
 
@@ -58,7 +58,7 @@ fn rows(rel: &Rel) -> BTreeSet<Vec<u64>> {
         .map(|i| {
             index
                 .context()
-                .resolve(index.algebra(i))
+                .resolve(index.manager(i))
                 .sort()
                 .bv_width()
                 .unwrap()
@@ -140,18 +140,18 @@ fn insert_and_contains_go_through_bound_records() {
     let four = bv(&mut cx, 4);
     let record = Row::bind(&mut cx, t);
     // A record set takes its members positionally.
-    Index::with_capacity(&cx, record.algebras(), 8, 16);
+    Index::with_capacity(&cx, record.managers(), 8, 16);
     let mut s = Rel::new_set(&cx, t);
     s.insert_rows([(1_u8, 200_u8), (2, 3)]);
     assert!(s.contains((1_u8, 200_u8)) && !s.contains((1_u8, 3_u8)));
     assert_eq!(s.count(), 2);
     // A record domain beside a scalar range flattens through a nested
     // tuple, and the constructor and the sort name the same columns.
-    Index::with_capacity(&cx, Row::product(&cx, &[&record, &four]).algebras(), 8, 16);
+    Index::with_capacity(&cx, Row::product(&cx, &[&record, &four]).managers(), 8, 16);
     let mut r = Rel::new(&cx, cx.sorts().constructor(t), four);
     r.insert(((1_u8, 2_u8), 3_u8));
     assert!(r.contains(((1_u8, 2_u8), 3_u8)) && !r.contains(((1_u8, 2_u8), 4_u8)));
-    assert_eq!(r.domain().algebras(), record.algebras());
+    assert_eq!(r.domain().managers(), record.managers());
     assert_eq!(r.root().index().arity(), 3);
 }
 
@@ -263,7 +263,7 @@ fn zero_column_relations_preserve_their_declared_universe() {
 fn a_diagonal_and_a_set_take_complements_in_their_declared_universes() {
     let mut cx = tiny();
     let row = bv(&mut cx, 2);
-    let a = row.algebras()[0];
+    let a = row.managers()[0];
     Index::with_capacity(&cx, &[a], 8, 16);
     Index::with_capacity(&cx, &[a, a], 8, 16);
     let mut set = Rel::new_set(&cx, &row);
@@ -282,7 +282,7 @@ fn a_diagonal_and_a_set_take_complements_in_their_declared_universes() {
 }
 
 #[test]
-fn boolean_algebra_combines_relations_over_one_index() {
+fn boolean_operations_combine_relations_over_one_index() {
     let mut cx = tiny();
     let four = bv(&mut cx, 4);
     let (a, b) = (set(&cx, &four, [1, 2]), set(&cx, &four, [2, 3]));
@@ -306,7 +306,7 @@ fn domain_sort_mismatch_is_rejected() {
     let four = bv(&mut cx, 4);
     let [a, b] = ["A", "B"].map(|name| {
         let sort = cx.sorts().record(name, &[("x", four.sort())]);
-        let domain = Row::new(&cx, sort, four.algebras().into(), 0);
+        let domain = Row::new(&cx, sort, four.managers().into(), 0);
         binary_rel(&cx, domain, four.clone())
     });
     let _ = a.apply(BoolOp::Or, &b);
@@ -364,7 +364,7 @@ fn wide_symbolic_insertion_fits_a_two_mib_stack() {
     let boolean = cx.sorts().bool();
     let sort = cx.sorts().product(std::iter::repeat_n(boolean, levels));
     let row = Row::bind(&mut cx, sort);
-    let args = vec![cx.t(row.algebras()[0]); levels];
+    let args = vec![cx.t(row.managers()[0]); levels];
     let mut relation = new_set(&cx, row);
     std::thread::Builder::new()
         .stack_size(2 * 1024 * 1024)
@@ -426,7 +426,7 @@ fn batches_sort_and_deduplicate_through_specialized_and_general_paths() {
 fn multi_word_columns_order_ground_and_symbolic_rows_together() {
     let mut cx = tiny();
     let seventy = bv(&mut cx, 70);
-    let p = cx.set(seventy.algebras()[0], &[7, 0]);
+    let p = cx.set(seventy.managers()[0], &[7, 0]);
     let mut r = new_set(&cx, seventy);
     // Rows that share only their low or only their high word stay distinct
     // beside a predicate's reserved span.
@@ -451,7 +451,7 @@ fn symbolic_rows_keep_independent_coordinates_and_separate_correlations() {
         cx.bind_field(cx.sorts().project(t, 0), backend);
         let sort = cx.sorts().project(t, 0);
         let four = Row::bind(&mut cx, sort);
-        let column = four.algebras()[0];
+        let column = four.managers()[0];
         let p = cx.set(column, &[1, 2]);
         let q = cx.set(column, &[3, 4]);
         let a = cx.set(column, &[5, 6]);
@@ -482,7 +482,7 @@ fn symbolic_rows_keep_independent_coordinates_and_separate_correlations() {
 fn symbolic_and_ground_rows_share_one_batch() {
     let mut cx = tiny();
     let four = bv(&mut cx, 4);
-    let column = four.algebras()[0];
+    let column = four.managers()[0];
     let some = |vs: &[u64]| Arg::Sym(cx.set(column, vs));
     let mut r = binary_rel(&cx, four.clone(), four.clone());
     r.insert_rows([

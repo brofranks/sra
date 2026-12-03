@@ -19,7 +19,7 @@ use std::ops::ControlFlow;
 use std::sync::Arc;
 
 use crate::backend::{
-    Algebra, Align, Backend, BoolOp, Cache, Cursor, Function, MapSpec, Refine, Values,
+    Align, Backend, BoolOp, Cache, Cursor, Function, FunctionManager, MapSpec, Refine, Values,
 };
 use crate::cache;
 use crate::scalar::{self, ScalarKind, ScalarSort};
@@ -998,10 +998,10 @@ fn last_affected(span: Span, clear: &[u64], flip: &[u64]) -> u32 {
 /// use sra::scalar::ScalarSort;
 ///
 /// let store = Arc::new(BddStore::default());
-/// let alg = store.bind(ScalarSort::bv(8)).unwrap();
-/// let p = alg.set(&[2, 5]);
-/// let mut cursor = alg.members(p);
-/// alg.dec_ref(p);
+/// let mgr = store.bind(ScalarSort::bv(8)).unwrap();
+/// let p = mgr.set(&[2, 5]);
+/// let mut cursor = mgr.members(p);
+/// mgr.dec_ref(p);
 /// assert_eq!(cursor.next(), Some(&[2][..]));
 /// assert_eq!(cursor.next(), Some(&[5][..]));
 /// assert_eq!(cursor.next(), None);
@@ -1071,8 +1071,8 @@ impl Default for BddStore {
 /// The stack holds tokens below the owned root, and no node borrow or guard
 /// survives `next`.
 struct BddCursor<'a> {
-    /// The algebra that interprets the diagram and retains its store.
-    algebra: &'a BddAlgebra,
+    /// The function manager that interprets the diagram and retains its store.
+    manager: &'a BddManager,
     /// The owned root, released when the cursor drops.
     root: Function,
     /// The encoded value assembled along the current path.
@@ -1086,9 +1086,9 @@ struct BddCursor<'a> {
 impl Cursor for BddCursor<'_> {
     fn next(&mut self) -> Option<&[u64]> {
         self.stack.last()?;
-        let span = self.algebra.span;
+        let span = self.manager.span;
         self.value.resize(span.sort.words(), 0);
-        let state = self.algebra.store.read();
+        let state = self.manager.store.read();
         while let Some(((f, next, empty), parents)) = self.stack.split_last_mut() {
             let level = parents.len() as u32;
             if *next == ASSIGNMENTS as u8 {
@@ -1133,17 +1133,17 @@ impl Cursor for BddCursor<'_> {
 
 impl Drop for BddCursor<'_> {
     fn drop(&mut self) {
-        self.algebra.dec_ref(self.root);
+        self.manager.dec_ref(self.root);
     }
 }
 
 /// A BDD store bound to one scalar sort, with the level span its width needs.
-struct BddAlgebra {
+struct BddManager {
     store: Arc<BddStore>,
     span: Span,
 }
 
-impl BddAlgebra {
+impl BddManager {
     /// Builds the image or preimage of nonempty operands under a checked bit map.
     fn transfer(
         &self,
@@ -1202,15 +1202,15 @@ impl BddAlgebra {
 
 impl Backend for BddStore {
     /// Accepts every scalar sort.
-    fn bind(self: Arc<Self>, sort: ScalarSort) -> Option<Box<dyn Algebra>> {
-        Some(Box::new(BddAlgebra {
+    fn bind(self: Arc<Self>, sort: ScalarSort) -> Option<Box<dyn FunctionManager>> {
+        Some(Box::new(BddManager {
             span: Span { sort },
             store: self,
         }))
     }
 }
 
-impl Algebra for BddAlgebra {
+impl FunctionManager for BddManager {
     fn sort(&self) -> ScalarSort {
         self.span.sort
     }
@@ -1671,7 +1671,7 @@ impl Algebra for BddAlgebra {
         );
         self.inc_ref(p);
         Box::new(BddCursor {
-            algebra: self,
+            manager: self,
             root: p,
             value: Vec::new(),
             stack: if p.is_f() {

@@ -50,7 +50,7 @@ pub struct Rel {
 impl Rel {
     fn empty(cx: &Context, args: Row, endpoints: Option<(Row, Row)>) -> Self {
         Self {
-            root: Index::new(cx, args.algebras()).empty(),
+            root: Index::new(cx, args.managers()).empty(),
             args,
             endpoints: endpoints.map(Arc::new),
         }
@@ -204,7 +204,7 @@ impl Rel {
     ///
     /// Panics if a row does not match the argument row in shape or sorts.
     /// Each predicate must belong to this relation's context and use its
-    /// destination column's algebra.
+    /// destination column's function manager.
     pub fn insert_rows(&mut self, rows: impl IntoIterator<Item = impl IntoRow>) {
         #[derive(Default)]
         struct Batch {
@@ -253,7 +253,7 @@ impl Rel {
         let mut spans = Vec::with_capacity(index.arity());
         let mut stride = 0;
         for j in 0..index.arity() {
-            let words = cx.resolve(index.algebra(j)).sort().words();
+            let words = cx.resolve(index.manager(j)).sort().words();
             spans.push(stride..stride + words);
             stride += words;
         }
