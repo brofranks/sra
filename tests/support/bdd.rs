@@ -1,6 +1,6 @@
 //! BDD fixtures shared by the public and white-box suites.
 
-use super::{Algebra, Arc, Backend, BddStore, Function, ScalarSort};
+use super::{Arc, Backend, BddStore, Function, FunctionManager, ScalarSort};
 
 /// Four value bits fit in one level. A nonconstant diagram has one branch
 /// over terminals.
@@ -21,13 +21,13 @@ pub fn roomy() -> Arc<BddStore> {
 }
 
 /// Binds the store to one scalar sort.
-pub fn bind(store: &Arc<BddStore>, sort: ScalarSort) -> Box<dyn Algebra> {
+pub fn bind(store: &Arc<BddStore>, sort: ScalarSort) -> Box<dyn FunctionManager> {
     Arc::clone(store).bind(sort).unwrap()
 }
 
 /// Every member of a predicate over a one-word sort.
-pub fn members(alg: &dyn Algebra, p: Function) -> Vec<u64> {
-    let mut cursor = alg.members(p);
+pub fn members(mgr: &dyn FunctionManager, p: Function) -> Vec<u64> {
+    let mut cursor = mgr.members(p);
     let mut out = Vec::new();
     while let Some(v) = cursor.next() {
         out.push(v[0]);
@@ -36,13 +36,13 @@ pub fn members(alg: &dyn Algebra, p: Function) -> Vec<u64> {
 }
 
 /// The predicate for the sorted values of a one-word sort.
-pub fn set(alg: &dyn Algebra, values: impl IntoIterator<Item = u64>) -> Function {
-    alg.set(&values.into_iter().collect::<Vec<_>>())
+pub fn set(mgr: &dyn FunctionManager, values: impl IntoIterator<Item = u64>) -> Function {
+    mgr.set(&values.into_iter().collect::<Vec<_>>())
 }
 
 /// The predicate testing `mask` bits of a one-word sort against `value`.
-pub fn bit(alg: &dyn Algebra, mask: u64, value: u64) -> Function {
-    alg.masked_eq(&[mask], &[value])
+pub fn bit(mgr: &dyn FunctionManager, mask: u64, value: u64) -> Function {
+    mgr.masked_eq(&[mask], &[value])
 }
 
 /// A three-level diagram whose two level-one nodes share both of their
@@ -50,13 +50,13 @@ pub fn bit(alg: &dyn Algebra, mask: u64, value: u64) -> Function {
 ///
 /// A product can reach the same operand pair by two routes and reuse its
 /// memoized result. The `low` pair names the two accepted low-bit values.
-pub fn shared(alg: &dyn Algebra, low: (u64, u64)) -> Function {
-    let (hi, mid) = (bit(alg, 1 << 12, 0), bit(alg, 1 << 6, 0));
-    let (a, b) = (bit(alg, 0x3F, low.0), bit(alg, 0x3F, low.1));
-    let (yes, no) = (alg.ite(mid, a, b), alg.ite(mid, b, a));
-    let root = alg.ite(hi, yes, no);
+pub fn shared(mgr: &dyn FunctionManager, low: (u64, u64)) -> Function {
+    let (hi, mid) = (bit(mgr, 1 << 12, 0), bit(mgr, 1 << 6, 0));
+    let (a, b) = (bit(mgr, 0x3F, low.0), bit(mgr, 0x3F, low.1));
+    let (yes, no) = (mgr.ite(mid, a, b), mgr.ite(mid, b, a));
+    let root = mgr.ite(hi, yes, no);
     for f in [hi, mid, a, b, yes, no] {
-        alg.dec_ref(f);
+        mgr.dec_ref(f);
     }
     root
 }
@@ -79,19 +79,19 @@ pub fn samples() -> impl Iterator<Item = u64> {
 }
 
 /// The class number of each four-bit value.
-pub fn classes(alg: &dyn Algebra, f: Function) -> Vec<u32> {
-    (0..16).map(|v| alg.evaluate(f, &[v])).collect()
+pub fn classes(mgr: &dyn FunctionManager, f: Function) -> Vec<u32> {
+    (0..16).map(|v| mgr.evaluate(f, &[v])).collect()
 }
 
 /// The partition labeling values below 16 by their residue modulo `n`, with
 /// label zero elsewhere.
-pub fn residues(alg: &dyn Algebra, n: u64) -> Function {
+pub fn residues(mgr: &dyn FunctionManager, n: u64) -> Function {
     let cases: Vec<(Function, u32)> = (1..n)
-        .map(|r| (set(alg, (0..16).filter(|v| v % n == r)), r as u32))
+        .map(|r| (set(mgr, (0..16).filter(|v| v % n == r)), r as u32))
         .collect();
-    let root = alg.cases(0, &cases, &mut Vec::new());
+    let root = mgr.cases(0, &cases, &mut Vec::new());
     for (f, _) in cases {
-        alg.dec_ref(f);
+        mgr.dec_ref(f);
     }
     root
 }

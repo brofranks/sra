@@ -1,6 +1,6 @@
-//! Public contracts for native indexes over bound scalar algebras.
+//! Public contracts for native indexes over bound function managers.
 //!
-//! The `tiny` fixture binds one two-bit algebra on each built-in backend,
+//! The `tiny` fixture binds one two-bit manager on each built-in backend,
 //! so every tuple can be checked against a closure over `0..4`. Most indexes
 //! start with one slot beside the two constants to exercise maintenance.
 //! The reentrant backends expose partition ownership and memo behavior
@@ -12,7 +12,7 @@ use std::thread;
 
 use sra::backend::{Backend, BoolOp};
 use sra::bdd::BddStore;
-use sra::context::{AlgebraId, Context};
+use sra::context::{Context, ManagerId};
 use sra::index::{Index, IndexRoot};
 use sra::scalar::ScalarSort;
 use sra::sparse::SparseStore;
@@ -25,7 +25,7 @@ use reentrant::Reentrant;
 
 const BV2: ScalarSort = ScalarSort::bv(2);
 
-fn tiny() -> (Context, [AlgebraId; 2]) {
+fn tiny() -> (Context, [ManagerId; 2]) {
     let mut cx = Context::empty();
     cx.register_backend("bdd", BddStore::with_capacity(8, 16, 1));
     cx.register_backend("sparse", SparseStore::with_capacity(8, 16, 1));
@@ -94,7 +94,7 @@ fn indexes_share_storage_by_exact_ordered_layout() {
     assert_ne!(index, other);
     assert_eq!(index.context(), &cx);
     assert_eq!(index.arity(), 2);
-    assert_eq!([index.algebra(0), index.algebra(1)], [a, b]);
+    assert_eq!([index.manager(0), index.manager(1)], [a, b]);
     let message = "index roots must share a physical layout";
     let foreign_index = Index::with_capacity(&other_cx, &foreign, 3, 2);
     rejects(message, || {
@@ -108,10 +108,10 @@ fn indexes_share_storage_by_exact_ordered_layout() {
     rejects(message, || {
         drop(index.cases(0, &index.empty(), &[(&cx.t(a), &other.full())]));
     });
-    rejects("case must use the level's algebra", || {
+    rejects("case must use the level's manager", || {
         drop(index.cases(0, &index.empty(), &[(&cx.t(b), &index.full())]));
     });
-    rejects("algebra belongs to another context", || {
+    rejects("manager belongs to another context", || {
         drop(Index::new(&cx, &foreign));
     });
 }
@@ -161,8 +161,8 @@ fn concurrent_first_requests_share_an_index() {
 
 #[test]
 fn cases_check_explicit_default_overlaps_in_both_orders() {
-    let (cx, algebras) = tiny();
-    for a in algebras {
+    let (cx, mgrs) = tiny();
+    for a in mgrs {
         let index = Index::with_capacity(&cx, &[a], 3, 2);
         let (empty, full) = (index.empty(), index.full());
         let (p, q) = (cx.set(a, &[1, 2]), cx.set(a, &[2, 3]));
@@ -181,8 +181,8 @@ fn cases_check_explicit_default_overlaps_in_both_orders() {
 
 #[test]
 fn only_retained_children_must_follow_their_parent() {
-    let (cx, algebras) = tiny();
-    for a in algebras {
+    let (cx, mgrs) = tiny();
+    for a in mgrs {
         let index = Index::with_capacity(&cx, &[a, a], 3, 2);
         let (empty, full) = (index.empty(), index.full());
         let earlier = index.values(0, &[1], std::slice::from_ref(&full));
@@ -206,8 +206,8 @@ fn only_retained_children_must_follow_their_parent() {
 
 #[test]
 fn values_require_sorted_packed_keys_and_nonempty_children() {
-    let (cx, algebras) = tiny();
-    for a in algebras {
+    let (cx, mgrs) = tiny();
+    for a in mgrs {
         let index = Index::with_capacity(&cx, &[a], 3, 2);
         let full = index.full();
         let children = [full.clone(), full.clone()];
@@ -344,9 +344,9 @@ fn counting_survives_same_index_collection_during_cell_construction() {
 fn alignment_can_apply_a_boolean_operation_in_an_independent_index() {
     for (index, backend) in reentrant_indexes(1, 8, 16) {
         let cx = index.context();
-        let algebra = index.algebra(0);
+        let mgr = index.manager(0);
         let (empty, full) = (index.empty(), index.full());
-        let at = |key| index.cases(0, &empty, &[(&cx.set(algebra, &[key]), &full)]);
+        let at = |key| index.cases(0, &empty, &[(&cx.set(mgr, &[key]), &full)]);
         let (a, b) = (at(1), at(3));
         let before = backend.calls().align;
         for _ in 0..2 {
@@ -411,7 +411,7 @@ fn boolean_memo_expires_when_switching_stores() {
     let y = point(&first, 1);
     let _old = x.apply(BoolOp::Or, &y);
 
-    // The stores share their first algebra and have three nonterminal
+    // The stores share their first function manager and have three nonterminal
     // slots each. Only the index store distinguishes these memo keys.
     let p = point(&second, 2);
     let q = point(&second, 3);
@@ -490,7 +490,7 @@ fn a_cloned_root_keeps_its_context_and_descendants_through_growth() {
 fn rejecting_a_backward_child_releases_its_partition() {
     for (index, backend) in reentrant_indexes(2, 8, 16) {
         let child = point(&index, 1);
-        let p = index.context().set(index.algebra(1), &[1]);
+        let p = index.context().set(index.manager(1), &[1]);
         let before = backend.refs();
         rejects("index child must follow its parent level", || {
             drop(index.cases(1, &index.empty(), &[(&p, &child)]));
@@ -574,7 +574,7 @@ fn collection_and_destruction_release_one_partition_per_node() {
         let duplicate = point(&index, 1);
         assert_eq!(backend.refs(), first);
         // Overlapping cases agree only when both designate the same root.
-        let all = index.context().t(index.algebra(0));
+        let all = index.context().t(index.manager(0));
         let common = index.cases(0, &old, &[(&all, &old), (&all, &duplicate)]);
         assert!(common.contains(&[1]));
         drop((old, duplicate, all, common));
@@ -610,7 +610,7 @@ fn concurrent_equal_nodes_retain_the_winner_through_collection() {
         let refs = backend.refs();
         assert!((1..=2).contains(&refs.len()));
         assert!(refs.iter().all(|&f| f == refs[0]));
-        let all = index.context().t(index.algebra(0));
+        let all = index.context().t(index.manager(0));
         drop(index.cases(0, &a, &[(&all, &a), (&all, &b)]));
         let p = point(&index, 2);
         let q = point(&index, 3);

@@ -6,9 +6,9 @@
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::Arc;
 
-use sra::backend::{Algebra, Backend, BoolOp, Function};
+use sra::backend::{Backend, BoolOp, Function, FunctionManager};
 use sra::bdd::BddStore;
-use sra::context::{AlgebraId, Context, Predicate};
+use sra::context::{Context, ManagerId, Predicate};
 use sra::scalar::ScalarSort;
 use sra::sparse::SparseStore;
 use sra::util::count::Count;
@@ -21,16 +21,16 @@ const BV4: ScalarSort = ScalarSort::bv(4);
 struct Nothing;
 
 impl Backend for Nothing {
-    fn bind(self: Arc<Self>, _: ScalarSort) -> Option<Box<dyn Algebra>> {
+    fn bind(self: Arc<Self>, _: ScalarSort) -> Option<Box<dyn FunctionManager>> {
         None
     }
 }
 
-/// A backend that always binds a Boolean algebra.
+/// A backend that always binds a function manager for the Boolean sort.
 struct Boolean;
 
 impl Backend for Boolean {
-    fn bind(self: Arc<Self>, _: ScalarSort) -> Option<Box<dyn Algebra>> {
+    fn bind(self: Arc<Self>, _: ScalarSort) -> Option<Box<dyn FunctionManager>> {
         Arc::new(BddStore::with_capacity(2, 0, 1)).bind(ScalarSort::bool())
     }
 }
@@ -64,7 +64,7 @@ fn assert_members(p: &Predicate, holds: impl Fn(u64) -> bool) {
 
 /// Probes a token immediately after releasing its last owner, before any
 /// allocations can reuse it.
-fn assert_released(cx: &Context, id: AlgebraId, f: Function) {
+fn assert_released(cx: &Context, id: ManagerId, f: Function) {
     rejects(
         "cannot decrement an unreferenced or reclaimed DAG node",
         || cx.resolve(id).dec_ref(f),
@@ -118,7 +118,7 @@ fn registering_a_backend_on_a_shared_context_is_rejected() {
 }
 
 #[test]
-fn existing_algebra_bindings_are_reused_while_predicates_are_live() {
+fn existing_manager_bindings_are_reused_while_predicates_are_live() {
     let mut cx = tiny();
     let ids = BACKENDS.map(|name| cx.bind(name, BV4));
     assert_ne!(ids[0], ids[1]);
@@ -127,7 +127,7 @@ fn existing_algebra_bindings_are_reused_while_predicates_are_live() {
     for ((name, id), p) in BACKENDS.into_iter().zip(ids).zip(predicates) {
         assert_eq!(cx.bind(name, BV4), id);
         assert_eq!(p.context(), &cx);
-        assert_eq!(p.algebra(), id);
+        assert_eq!(p.manager(), id);
         assert!(p.contains(&[4]));
     }
     let sort = ScalarSort::bv(13);
@@ -153,7 +153,7 @@ fn a_binding_reporting_the_wrong_sort_is_rejected() {
 
 #[test]
 #[should_panic(expected = "cannot change bindings on a shared context")]
-fn creating_an_algebra_on_a_shared_context_is_rejected() {
+fn creating_a_manager_on_a_shared_context_is_rejected() {
     let mut cx = tiny();
     let id = cx.bind("bdd", BV4);
     let _p = cx.t(id);
@@ -171,16 +171,16 @@ fn selections_belong_to_individual_record_members() {
     let a = sorts.project(pair, 0);
     let b = sorts.project(pair, 1);
     let other = sorts.project(sorts.record("Other", &members), 0);
-    assert_eq!(cx.algebra("bdd", BV4), None);
+    assert_eq!(cx.manager("bdd", BV4), None);
     assert_eq!(cx.field(a), None);
     let bdd = cx.bind_field(a, "bdd");
-    assert_eq!(cx.algebra("bdd", BV4), Some(bdd));
+    assert_eq!(cx.manager("bdd", BV4), Some(bdd));
     assert_eq!(cx.field(b), None);
     assert_eq!(cx.field(other), None);
     rejects("already bound to a different backend", || {
         cx.bind_field(a, "sparse");
     });
-    assert_eq!(cx.algebra("sparse", BV4), None);
+    assert_eq!(cx.manager("sparse", BV4), None);
     let sparse = cx.bind_field(b, "sparse");
     assert_ne!(bdd, sparse);
     assert_eq!(cx.bind_field(other, "bdd"), bdd);
@@ -226,7 +226,7 @@ fn fields_require_local_scalar_record_projections() {
 }
 
 #[test]
-fn a_new_field_needs_exclusive_access_even_when_its_algebra_exists() {
+fn a_new_field_needs_exclusive_access_even_when_its_manager_exists() {
     let mut cx = tiny();
     let id = cx.bind("sparse", BV4);
     let sorts = cx.sorts();
@@ -243,12 +243,12 @@ fn a_new_field_needs_exclusive_access_even_when_its_algebra_exists() {
 // --- predicate operations ----
 
 #[test]
-fn constant_constructors_reject_a_foreign_algebra_before_returning() {
+fn constant_constructors_reject_a_foreign_manager_before_returning() {
     let id = tiny().bind("bdd", BV4);
     let mut cx = tiny();
     cx.bind("bdd", BV4);
     // An invalid result would panic on drop and hide a missing constructor check.
-    let expected = "algebra belongs to another context";
+    let expected = "manager belongs to another context";
     rejects(expected, || std::mem::forget(cx.t(id)));
     rejects(expected, || std::mem::forget(cx.f(id)));
 }
@@ -345,7 +345,7 @@ fn membership_rejects_invalid_encodings_even_for_constants() {
 }
 
 #[test]
-fn predicates_reject_mixed_algebras_in_every_operand_position() {
+fn predicates_reject_mixed_managers_in_every_operand_position() {
     let mut cx = tiny();
     let sort = ScalarSort::bool();
     let [a, b] = BACKENDS.map(|name| cx.bind(name, sort));
@@ -359,7 +359,7 @@ fn predicates_reject_mixed_algebras_in_every_operand_position() {
         cx.set(same_backend, &[0]),
         other.set(foreign, &[0]),
     ] {
-        let expected = "operands must belong to the same algebra";
+        let expected = "operands must belong to the same manager";
         for (left, right) in [(&p, &q), (&q, &p)] {
             rejects(expected, || {
                 let _ = left.or(right);

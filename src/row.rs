@@ -9,7 +9,7 @@ use std::iter;
 use std::sync::Arc;
 
 use crate::ast::{FuncDecl, Sort, SortKind, Sorts};
-use crate::context::{AlgebraId, Context, Predicate};
+use crate::context::{Context, ManagerId, Predicate};
 use crate::scalar::ScalarSort;
 
 const DEFAULT_BACKEND: &str = "sparse";
@@ -85,28 +85,28 @@ impl Leaves {
     }
 }
 
-/// A logical sort bound to an immutable slice of scalar algebras.
+/// A logical sort bound to an immutable slice of function manager IDs.
 ///
 /// Member rows share the layout. A row retains its sort's identity without
 /// retaining the context, so other fields can still be bound during setup.
 #[derive(Clone, Debug)]
 pub struct Row {
     sort: Sort,
-    layout: Arc<[AlgebraId]>,
+    layout: Arc<[ManagerId]>,
     start: usize,
 }
 
 impl Row {
     /// A row over the slice of `layout` starting at `start`.
     ///
-    /// Each algebra must have the exact scalar sort at its position. The
+    /// Each function manager must have the exact scalar sort at its position. The
     /// caller selects the backend independently for each position.
     ///
     /// # Panics
     ///
-    /// Panics if the slice does not cover the sort, a selected algebra has
-    /// the wrong scalar sort, or the sort or a selected algebra is foreign.
-    pub fn new(cx: &Context, sort: Sort, layout: Arc<[AlgebraId]>, start: usize) -> Self {
+    /// Panics if the slice does not cover the sort, a selected manager has
+    /// the wrong scalar sort, or the sort or a selected manager is foreign.
+    pub fn new(cx: &Context, sort: Sort, layout: Arc<[ManagerId]>, start: usize) -> Self {
         let (_, mut leaves) = Leaves::new(cx.sorts(), sort.into());
         assert!(
             start <= layout.len() && sort.scalar_len() <= layout.len() - start,
@@ -117,14 +117,14 @@ impl Row {
             layout,
             start,
         };
-        for &id in row.algebras() {
+        for &id in row.managers() {
             let (scalar, _) = leaves
                 .next(cx.sorts())
                 .expect("row sort must supply every scalar leaf");
             assert_eq!(
                 cx.resolve(id).sort(),
                 scalar,
-                "row algebra must match its logical scalar sort"
+                "row manager must match its logical scalar sort"
             );
         }
         row
@@ -132,7 +132,7 @@ impl Row {
 
     // Bound leaves match their scalar sorts by construction, so these rows
     // skip the layout validation of `Row::new`.
-    fn collect(sort: Sort, ids: impl Iterator<Item = AlgebraId>) -> Self {
+    fn collect(sort: Sort, ids: impl Iterator<Item = ManagerId>) -> Self {
         let mut layout = Vec::with_capacity(sort.scalar_len());
         layout.extend(ids);
         Self {
@@ -144,7 +144,7 @@ impl Row {
 
     /// Binds the row's scalar leaves and returns their layout.
     ///
-    /// Configured record members keep their algebras. Unbound members are
+    /// Configured record members keep their function managers. Unbound members are
     /// bound to the registered `sparse` backend, which becomes their field
     /// binding. Anonymous scalars use the same backend. A projection binds
     /// only its range. If binding fails partway, earlier bindings remain
@@ -183,7 +183,7 @@ impl Row {
             iter::from_fn(|| leaves.next(cx.sorts())).map(|(scalar, field)| {
                 match field {
                     Some(accessor) => cx.field(accessor),
-                    None => cx.algebra(DEFAULT_BACKEND, scalar),
+                    None => cx.manager(DEFAULT_BACKEND, scalar),
                 }
                 .expect("row field must be bound")
             }),
@@ -199,7 +199,7 @@ impl Row {
     /// overflows.
     pub fn product(cx: &Context, rows: &[&Self]) -> Self {
         let sort = cx.sorts().product(rows.iter().map(|row| row.sort));
-        Self::collect(sort, rows.iter().flat_map(|row| row.algebras()).copied())
+        Self::collect(sort, rows.iter().flat_map(|row| row.managers()).copied())
     }
 
     /// The logical sort carried by this row.
@@ -208,9 +208,9 @@ impl Row {
         self.sort
     }
 
-    /// The algebras in scalar-leaf order, one per independent position.
+    /// The function manager IDs in scalar-leaf order, one per independent position.
     #[inline(always)]
-    pub fn algebras(&self) -> &[AlgebraId] {
+    pub fn managers(&self) -> &[ManagerId] {
         &self.layout[self.start..][..self.sort.scalar_len()]
     }
 
@@ -254,7 +254,7 @@ impl Row {
 
 /// A stored relation endpoint supplied as a bound row, sort, or declaration.
 pub trait Domain {
-    /// The endpoint row over its previously bound scalar algebras.
+    /// The endpoint row over its previously bound managers.
     ///
     /// # Panics
     ///
@@ -285,12 +285,12 @@ impl Domain for &Row {
 /// physical layout.
 #[derive(Clone, Copy, Debug)]
 pub struct RowRef<'a> {
-    /// The context interpreting the sort and algebras.
+    /// The context interpreting the sort and function managers.
     pub cx: &'a Context,
     /// The logical sort.
     pub sort: Sort,
-    /// The bound algebras in scalar-leaf order.
-    pub algebras: &'a [AlgebraId],
+    /// The function manager IDs in scalar-leaf order.
+    pub managers: &'a [ManagerId],
     /// The immediate member sorts of an aggregate, in declaration order.
     pub members: &'a [Sort],
 }
@@ -308,7 +308,7 @@ impl RowRef<'_> {
         then(RowRef {
             cx: self.cx,
             sort,
-            algebras: &self.algebras[offset..][..sort.scalar_len()],
+            managers: &self.managers[offset..][..sort.scalar_len()],
             members: &member_sorts(self.cx, sort),
         });
     }
@@ -400,7 +400,7 @@ pub fn append(cx: &Context, args: impl IntoRow, row: &Row, out: &mut impl RowSin
 /// Panics if the row belongs to another context or the appended words do
 /// not encode exactly its scalar values. Passing any predicate to a ground
 /// sink also panics. In a symbolic sink each predicate must match its
-/// destination offset, context, and algebra.
+/// destination offset, context, and function manager.
 ///
 /// A panic can leave a partially written or invalid row in `out` after the
 /// rows already appended.
@@ -415,7 +415,7 @@ pub fn append_rows(
     let view = RowRef {
         cx,
         sort: row.sort(),
-        algebras: row.algebras(),
+        managers: row.managers(),
         members: &members,
     };
     let mut any = false;
@@ -424,7 +424,7 @@ pub fn append_rows(
         let mut p = out.predicates().map_or(0, |v| v.len());
         args.append(view, out);
         let mut i = start;
-        for column in row.algebras() {
+        for column in row.managers() {
             let sort = cx.resolve(*column).sort();
             assert!(
                 i + sort.words() <= out.words().len(),
@@ -445,9 +445,9 @@ pub fn append_rows(
                     "predicate belongs to another context"
                 );
                 assert_eq!(
-                    predicate.algebra(),
+                    predicate.manager(),
                     *column,
-                    "predicate uses an incompatible algebra"
+                    "predicate uses an incompatible manager"
                 );
                 p += 1;
             }
@@ -563,26 +563,26 @@ impl<const N: usize> IntoRow for [u64; N] {
 
 /// Appends `p` as the predicate over `column` of `cx`, reserving its scalar
 /// span.
-fn predicate(p: &Predicate, cx: &Context, column: AlgebraId, out: &mut impl RowSink) {
+fn predicate(p: &Predicate, cx: &Context, column: ManagerId, out: &mut impl RowSink) {
     assert!(p.context() == cx, "predicate belongs to another context");
     assert_eq!(
-        p.algebra(),
+        p.manager(),
         column,
-        "predicate uses an incompatible algebra"
+        "predicate uses an incompatible manager"
     );
     let i = out.words().len();
     out.predicates()
         .expect("row arguments must be ground values")
         .push((i, p.clone()));
     out.words()
-        .resize(i + p.context().resolve(p.algebra()).sort().words(), 0);
+        .resize(i + p.context().resolve(p.manager()).sort().words(), 0);
 }
 
 impl IntoRow for Predicate {
     fn append(&self, row: RowRef<'_>, out: &mut impl RowSink) {
         // Rejects aggregate destinations, including one-member records.
         row.sort.scalar();
-        predicate(self, row.cx, row.algebras[0], out);
+        predicate(self, row.cx, row.managers[0], out);
     }
 }
 
@@ -621,7 +621,7 @@ macro_rules! predicate_args {
                     row.sort.scalar_len(),
                     "predicate row has the wrong column count"
                 );
-                for (p, &column) in self.iter().zip(row.algebras) {
+                for (p, &column) in self.iter().zip(row.managers) {
                     predicate(p, row.cx, column, out);
                 }
             }

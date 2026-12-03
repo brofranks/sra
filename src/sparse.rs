@@ -16,7 +16,7 @@ use std::slice;
 use std::sync::Arc;
 
 use crate::backend::{
-    self, Algebra, Align, Backend, BoolOp, Cursor, Function, MapSpec, Refine, Values,
+    self, Align, Backend, BoolOp, Cursor, Function, FunctionManager, MapSpec, Refine, Values,
 };
 use crate::scalar::{self, ScalarKind, ScalarSort};
 use crate::util::count::Count;
@@ -378,12 +378,12 @@ impl Grow for State {
 ///
 /// Roots are [`Function`] tokens with manual external reference counts.
 /// Equal maps share a token within one store and sort. A live root can be
-/// used through any algebra bound to that store and sort. Different sorts
-/// can share a token when their initial payload and edge words coincide.
+/// used through any function manager bound to that store and sort. Different
+/// sorts can share a token when their initial payload and edge words coincide.
 ///
 /// Numeric cuts operate on Boolean and bit-vector sorts. The backend rejects
-/// [`Algebra::masked_eq`]. Transfers handle empty endpoints, identity and
-/// constant bit maps, bit-map preimages with a full target, and XOR images
+/// [`FunctionManager::masked_eq`]. Transfers handle empty endpoints, identity
+/// and constant bit maps, bit-map preimages with a full target, and XOR images
 /// of a full source directly. Other transfers enumerate the source members.
 #[derive(Debug)]
 pub struct SparseStore {
@@ -423,14 +423,18 @@ impl Backend for SparseStore {
     /// A sort of at most 32 bits packs each transition in one word, a two-word
     /// sort fixes its key width statically, and any other sort carries its key
     /// width at run time.
-    fn bind(self: Arc<Self>, sort: ScalarSort) -> Option<Box<dyn Algebra>> {
-        fn algebra<L: Layout>(store: Arc<SparseStore>, sort: ScalarSort, l: L) -> Box<dyn Algebra> {
-            Box::new(SparseAlgebra { store, sort, l })
+    fn bind(self: Arc<Self>, sort: ScalarSort) -> Option<Box<dyn FunctionManager>> {
+        fn manager<L: Layout>(
+            store: Arc<SparseStore>,
+            sort: ScalarSort,
+            l: L,
+        ) -> Box<dyn FunctionManager> {
+            Box::new(SparseManager { store, sort, l })
         }
         Some(match sort.words() {
-            _ if sort.width() <= 32 => algebra(self, sort, Packed),
-            2 => algebra(self, sort, Wide::<2>(2)),
-            words => algebra(self, sort, Wide::<0>(words)),
+            _ if sort.width() <= 32 => manager(self, sort, Packed),
+            2 => manager(self, sort, Wide::<2>(2)),
+            words => manager(self, sort, Wide::<0>(words)),
         })
     }
 }
@@ -441,7 +445,7 @@ impl Backend for SparseStore {
 /// It jumps across excluded runs, and increments across included runs using
 /// the complete logical width.
 struct SparseCursor<'a, L: Layout> {
-    algebra: &'a SparseAlgebra<L>,
+    manager: &'a SparseManager<L>,
     root: Function,
     offset: usize,
     /// The current words, empty before the first advance and absent after
@@ -451,8 +455,8 @@ struct SparseCursor<'a, L: Layout> {
 
 impl<L: Layout> Cursor for SparseCursor<'_, L> {
     fn next(&mut self) -> Option<&[u64]> {
-        let alg = self.algebra;
-        let (sort, l) = (alg.sort, alg.l);
+        let mgr = self.manager;
+        let (sort, l) = (mgr.sort, mgr.l);
         let value = self.value.as_mut()?;
         if value.is_empty() {
             value.resize(sort.words(), 0);
@@ -460,7 +464,7 @@ impl<L: Layout> Cursor for SparseCursor<'_, L> {
             self.value = None;
             return None;
         }
-        let state = alg.store.shared.read(alg.store.threads);
+        let state = mgr.store.shared.read(mgr.store.threads);
         let node = state.node(self.root);
         let stride = l.stride();
         while self.offset < node.edges.len()
@@ -484,19 +488,19 @@ impl<L: Layout> Cursor for SparseCursor<'_, L> {
 
 impl<L: Layout> Drop for SparseCursor<'_, L> {
     fn drop(&mut self) {
-        self.algebra.dec_ref(self.root);
+        self.manager.dec_ref(self.root);
     }
 }
 
 /// A sparse table bound to one scalar sort, with the transition layout its
 /// width selects.
-struct SparseAlgebra<L> {
+struct SparseManager<L> {
     store: Arc<SparseStore>,
     sort: ScalarSort,
     l: L,
 }
 
-impl<L: Layout> SparseAlgebra<L> {
+impl<L: Layout> SparseManager<L> {
     /// The images of `p` under `map` within `q`, or with `image` false, the
     /// members of `p` whose image lies in `q`.
     fn transfer(&self, map: &MapSpec, p: Function, q: Function, image: bool) -> Function {
@@ -545,7 +549,7 @@ impl<L: Layout> SparseAlgebra<L> {
     }
 }
 
-impl<L: Layout> Algebra for SparseAlgebra<L> {
+impl<L: Layout> FunctionManager for SparseManager<L> {
     /// The bound scalar sort.
     fn sort(&self) -> ScalarSort {
         self.sort
@@ -1176,7 +1180,7 @@ impl<L: Layout> Algebra for SparseAlgebra<L> {
         );
         self.inc_ref(p);
         Box::new(SparseCursor {
-            algebra: self,
+            manager: self,
             root: p,
             offset: 0,
             value: (!p.is_f()).then(Vec::new),

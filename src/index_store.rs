@@ -1,13 +1,13 @@
-//! Native tuple storage over bound scalar algebras.
+//! Native tuple storage over function managers bound to scalar sorts.
 //!
 //! A node partitions one level's sort and follows a continuation for each
-//! class. Nested admission goes from the index to its algebras. Cell
+//! class. Nested admission goes from the index to its managers. Cell
 //! delivery takes place outside both stores' guards.
 
 use std::cell::Cell;
 use std::ops::ControlFlow;
 
-use crate::backend::{Algebra, Align, BoolOp, Function, Refine, Values};
+use crate::backend::{Align, BoolOp, Function, FunctionManager, Refine, Values};
 use crate::idx;
 use crate::util::count::Count;
 use crate::util::dag::{Dag, Exhausted, Grow, Idx, Map, NeedGrowth, Read, Shared, structural_hash};
@@ -54,15 +54,15 @@ impl Node {
 }
 
 /// Owns a temporary partition or cell until it is transferred or released.
-struct Held<'a> {
-    algebra: &'a dyn Algebra,
+struct FunctionGuard<'a> {
+    manager: &'a dyn FunctionManager,
     f: Option<Function>,
 }
 
-impl<'a> Held<'a> {
-    fn new(algebra: &'a dyn Algebra, f: Function) -> Self {
+impl<'a> FunctionGuard<'a> {
+    fn new(mgr: &'a dyn FunctionManager, f: Function) -> Self {
         Self {
-            algebra,
+            manager: mgr,
             f: Some(f),
         }
     }
@@ -72,10 +72,10 @@ impl<'a> Held<'a> {
     }
 }
 
-impl Drop for Held<'_> {
+impl Drop for FunctionGuard<'_> {
     fn drop(&mut self) {
         if let Some(f) = self.f {
-            self.algebra.dec_ref(f);
+            self.manager.dec_ref(f);
         }
     }
 }
@@ -188,16 +188,16 @@ impl Scratch {
 }
 
 thread_local! {
-    // Each call takes ownership of its scratch. An algebra can call into
+    // Each call takes ownership of its scratch. A function manager can call into
     // another index on the same thread.
     static BUILD: Cell<Build> = Cell::default();
     static APPLY: Cell<Scratch> = Cell::default();
 }
 
-type Algebras = [Box<dyn Algebra>];
+type Managers = [Box<dyn FunctionManager>];
 type State = Dag<Id, Node, Id>;
 
-/// One owned partition per released node, batched by bound algebra.
+/// One owned partition per released node, batched by bound manager.
 #[derive(Default)]
 struct Batches(Map<usize, Vec<Function>>);
 
@@ -209,17 +209,17 @@ impl Batches {
             .push(node.partition);
     }
 
-    fn release(self, algebras: &Algebras) {
+    fn release(self, mgrs: &Managers) {
         for (id, roots) in self.0 {
-            algebras[id].dec_refs(&roots);
+            mgrs[id].dec_refs(&roots);
         }
     }
 }
 
 impl Grow for State {
-    type Cx<'a> = (&'a [usize], &'a Algebras);
+    type Cx<'a> = (&'a [usize], &'a Managers);
 
-    fn grow(&mut self, exhausted: Exhausted, (layout, algebras): Self::Cx<'_>) {
+    fn grow(&mut self, exhausted: Exhausted, (layout, mgrs): Self::Cx<'_>) {
         let mut batches = Batches::default();
         self.maintain(
             exhausted,
@@ -228,7 +228,7 @@ impl Grow for State {
             |node| batches.push(layout, node),
             |node, edges| structural_hash((node.level, node.partition, edges)),
         );
-        batches.release(algebras);
+        batches.release(mgrs);
     }
 }
 
@@ -241,7 +241,7 @@ impl State {
     fn try_intern(
         &self,
         level: u32,
-        partition: &mut Held<'_>,
+        partition: &mut FunctionGuard<'_>,
         children: &[Id],
     ) -> Result<Id, NeedGrowth> {
         let f = partition.function();
@@ -262,7 +262,7 @@ impl State {
             children,
         );
         if id.is_err() && partition.f.is_none() {
-            partition.algebra.inc_ref(f);
+            partition.manager.inc_ref(f);
             partition.f = Some(f);
         }
         id
@@ -271,7 +271,7 @@ impl State {
     /// Aligns partitions, applies the operation per cell, and coarsens the result.
     fn try_apply(
         &self,
-        (layout, algebras): <Self as Grow>::Cx<'_>,
+        (layout, mgrs): <Self as Grow>::Cx<'_>,
         s: &mut Scratch,
         op: BoolOp,
         mut a: Id,
@@ -281,7 +281,7 @@ impl State {
             key: (BoolOp, Id, Id),
             level: u32,
             f: Function,
-            owned: Option<Held<'a>>,
+            owned: Option<FunctionGuard<'a>>,
             pending: usize,
             first: usize,
         }
@@ -299,15 +299,14 @@ impl State {
                 let left = self.node(a);
                 let right = self.node(b);
                 let level = left.level.min(right.level);
-                let algebra = algebras[layout[level as usize]].as_ref();
+                let mgr = mgrs[layout[level as usize]].as_ref();
                 let left_at = left.level == level;
                 let right_at = right.level == level;
                 let pending = s.pending.len();
                 let (f, owned) = if left_at && right_at && left.partition != right.partition {
                     s.labels.clear();
-                    let f =
-                        algebra.align(left.partition, right.partition, &mut s.labels, &mut s.align);
-                    let owned = Held::new(algebra, f);
+                    let f = mgr.align(left.partition, right.partition, &mut s.labels, &mut s.align);
+                    let owned = FunctionGuard::new(mgr, f);
                     s.pending.extend(
                         s.labels
                             .iter()
@@ -355,7 +354,7 @@ impl State {
                     first,
                     ..
                 } = parent;
-                let algebra = algebras[layout[level as usize]].as_ref();
+                let mgr = mgrs[layout[level as usize]].as_ref();
                 let mut len = 0;
                 s.slots.clear();
                 s.classes.restart(s.children.len() - first);
@@ -374,13 +373,13 @@ impl State {
                     children[0]
                 } else {
                     let mut partition = if len != s.slots.len() {
-                        let q = Held::new(algebra, algebra.quotient(f, &s.slots, &mut s.align));
+                        let q = FunctionGuard::new(mgr, mgr.quotient(f, &s.slots, &mut s.align));
                         drop(owned);
                         q
                     } else {
                         owned.unwrap_or_else(|| {
-                            algebra.inc_ref(f);
-                            Held::new(algebra, f)
+                            mgr.inc_ref(f);
+                            FunctionGuard::new(mgr, f)
                         })
                     };
                     self.try_intern(level, &mut partition, children)?
@@ -403,10 +402,10 @@ impl State {
 /// Each returned ID carries one reference for the caller to release with
 /// [`Self::dec_ref`]. Constants are unaffected by reference counting.
 ///
-/// Operations can enter the layout's algebras, including during
+/// Operations can enter the layout's function managers, including during
 /// maintenance, so callers run them outside scalar-store guards.
 pub struct Store {
-    /// The registry position of each algebra, in level order.
+    /// The registry position of each function manager, in level order.
     pub layout: Box<[usize]>,
     shared: Shared<State>,
 }
@@ -414,7 +413,7 @@ pub struct Store {
 impl Store {
     /// Creates a store over the layout holding only the two constants.
     ///
-    /// Each level names its algebra by position in the caller's registry.
+    /// Each level names its function manager by position in the caller's registry.
     /// The layout has at most `u32::MAX` levels.
     ///
     /// # Panics
@@ -429,8 +428,8 @@ impl Store {
     }
 
     #[inline(always)]
-    fn read(&self, algebras: &Algebras) -> Read<'_, State> {
-        self.shared.read((&self.layout, algebras))
+    fn read(&self, mgrs: &Managers) -> Read<'_, State> {
+        self.shared.read((&self.layout, mgrs))
     }
 
     /// Whether one packed value per level forms a member of `root`.
@@ -439,17 +438,17 @@ impl Store {
     ///
     /// Panics if `words` has the wrong length or a value is outside its
     /// level's sort, including at levels the root skips.
-    pub fn contains(&self, algebras: &Algebras, mut root: Id, mut words: &[u64]) -> bool {
-        let state = self.read(algebras);
+    pub fn contains(&self, mgrs: &Managers, mut root: Id, mut words: &[u64]) -> bool {
+        let state = self.read(mgrs);
         let mut node = state.node(root);
         for (i, &id) in self.layout.iter().enumerate() {
-            let algebra = algebras[id].as_ref();
-            let sort = algebra.sort();
+            let mgr = mgrs[id].as_ref();
+            let sort = mgr.sort();
             let value = words
                 .split_off(..sort.words())
                 .expect("one encoded value is required per index level");
             if node.level as usize == i {
-                let slot = algebra.evaluate(node.partition, value);
+                let slot = mgr.evaluate(node.partition, value);
                 root = node.edges[slot as usize];
                 node = state.node(root);
             } else {
@@ -468,13 +467,13 @@ impl Store {
 
     /// The exact number of tuples in `root`, including every choice at the
     /// levels it skips.
-    pub fn count(&self, algebras: &Algebras, root: Id) -> Count {
+    pub fn count(&self, mgrs: &Managers, root: Id) -> Count {
         if root == Id::FALSE {
             return Count::ZERO;
         }
         let mut bits = vec![0; self.layout.len() + 1];
         for i in (0..self.layout.len()).rev() {
-            bits[i] = bits[i + 1] + u64::from(algebras[self.layout[i]].sort().width());
+            bits[i] = bits[i + 1] + u64::from(mgrs[self.layout[i]].sort().width());
         }
         if root == Id::TRUE {
             return Count::from(1).shift(bits[0]);
@@ -489,7 +488,7 @@ impl Store {
         let (mut id, mut next) = (root, 0);
         loop {
             let node = {
-                let state = self.read(algebras);
+                let state = self.read(mgrs);
                 let node = state.node(id);
                 let edges = &node.edges[next..];
                 if let Some(i) = edges
@@ -503,17 +502,17 @@ impl Store {
                 *node.value
             };
             let level = node.level as usize;
-            let algebra = algebras[self.layout[level]].as_ref();
+            let mgr = mgrs[self.layout[level]].as_ref();
             let mut n = Count::ZERO;
-            let _ = algebra.refine(
+            let _ = mgr.refine(
                 node.partition,
                 Function::TRUE,
                 &mut scratch,
                 &mut |i| i != node.hole,
                 &mut |i, build| {
-                    let child = self.read(algebras).node(id).edges[i as usize];
-                    let cell = Held::new(algebra, build());
-                    let members = algebra.count(cell.function());
+                    let child = self.read(mgrs).node(id).edges[i as usize];
+                    let cell = FunctionGuard::new(mgr, build());
+                    let members = mgr.count(cell.function());
                     n += if child == Id::TRUE {
                         members.shift(bits[level + 1])
                     } else {
@@ -531,16 +530,22 @@ impl Store {
         }
     }
 
-    fn branch(&self, algebras: &Algebras, level: usize, mut f: Held<'_>, children: &[Id]) -> Id {
+    fn branch(
+        &self,
+        mgrs: &Managers,
+        level: usize,
+        mut f: FunctionGuard<'_>,
+        children: &[Id],
+    ) -> Id {
         if let [id] = *children {
-            self.inc_ref(algebras, id);
+            self.inc_ref(mgrs, id);
             return id;
         }
         assert!(
             !children.is_empty() && !f.function().is_constant(),
             "partition must supply one continuation per class"
         );
-        self.shared.retry((&self.layout, algebras), |state| {
+        self.shared.retry((&self.layout, mgrs), |state| {
             let level = level as u32;
             assert!(
                 children.iter().all(|&id| state.node(id).level > level),
@@ -554,24 +559,24 @@ impl Store {
 
     fn build(
         &self,
-        algebras: &Algebras,
+        mgrs: &Managers,
         level: usize,
         default: Id,
         len: usize,
-        build: impl FnOnce(&dyn Algebra, &mut Build) -> Function,
+        build: impl FnOnce(&dyn FunctionManager, &mut Build) -> Function,
     ) -> Id {
-        let algebra = algebras[self.layout[level]].as_ref();
+        let mgr = mgrs[self.layout[level]].as_ref();
         let mut s = BUILD.take();
         s.restart(default, len);
-        let f = Held::new(algebra, build(algebra, &mut s));
+        let f = FunctionGuard::new(mgr, build(mgr, &mut s));
         s.slots
             .extend(s.labels.iter().map(|&i| s.children[i as usize]));
-        let id = self.branch(algebras, level, f, &s.slots);
+        let id = self.branch(mgrs, level, f, &s.slots);
         BUILD.set(s);
         id
     }
 
-    /// Returns the set that follows each predicate of the level's algebra
+    /// Returns the set that follows each predicate of the level's function manager
     /// to its continuation, and `default` elsewhere.
     ///
     /// A level with one reachable continuation collapses to that child.
@@ -583,19 +588,19 @@ impl Store {
     /// `level`.
     pub fn cases(
         &self,
-        algebras: &Algebras,
+        mgrs: &Managers,
         level: usize,
         default: Id,
         cases: impl ExactSizeIterator<Item = (Function, Id)>,
     ) -> Id {
-        self.build(algebras, level, default, cases.len(), |algebra, s| {
+        self.build(mgrs, level, default, cases.len(), |mgr, s| {
             // Explicit default cases keep label zero so they still take
             // part in overlap checking.
             for (predicate, child) in cases {
                 let label = s.label(child);
                 s.cases.push((predicate, label));
             }
-            algebra.cases(0, &s.cases, &mut s.labels)
+            mgr.cases(0, &s.cases, &mut s.labels)
         })
     }
 
@@ -605,29 +610,29 @@ impl Store {
     /// # Panics
     ///
     /// Panics if `level` is outside the layout, a child is `FALSE`, the keys
-    /// break the packing of [`Algebra::set`] or differ in number from the
+    /// break the packing of [`FunctionManager::set`] or differ in number from the
     /// children, or a retained child starts at or before `level`.
     pub fn values(
         &self,
-        algebras: &Algebras,
+        mgrs: &Managers,
         level: usize,
         keys: &[u64],
         children: impl ExactSizeIterator<Item = Id>,
     ) -> Id {
-        self.build(algebras, level, Id::FALSE, children.len(), |algebra, s| {
+        self.build(mgrs, level, Id::FALSE, children.len(), |mgr, s| {
             for child in children {
                 assert!(child != Id::FALSE, "values require nonempty continuations");
                 let label = s.label(child);
                 s.key_labels.push(label);
             }
-            algebra.values(0, keys, &s.key_labels, &mut s.labels, &mut s.values)
+            mgr.values(0, keys, &s.key_labels, &mut s.labels, &mut s.values)
         })
     }
 
     /// Returns the set `op(a, b)`, where `AndNot` is `a` minus `b`.
-    pub fn apply(&self, algebras: &Algebras, op: BoolOp, a: Id, b: Id) -> Id {
+    pub fn apply(&self, mgrs: &Managers, op: BoolOp, a: Id, b: Id) -> Id {
         let mut s = APPLY.take();
-        let columns = (&*self.layout, algebras);
+        let columns = (&*self.layout, mgrs);
         let id = self.shared.retry(columns, |state| {
             // Check the epoch while admitted. A failed attempt may
             // leave unreferenced results for maintenance to reclaim.
@@ -644,9 +649,9 @@ impl Store {
 
     /// Acquires one reference to a live root.
     #[inline(always)]
-    pub fn inc_ref(&self, algebras: &Algebras, id: Id) {
+    pub fn inc_ref(&self, mgrs: &Managers, id: Id) {
         if !id.is_constant() {
-            self.read(algebras).inc_ref(id);
+            self.read(mgrs).inc_ref(id);
         }
     }
 
@@ -654,14 +659,14 @@ impl Store {
     ///
     /// Maintenance reclaims the nodes that no referenced root reaches.
     #[inline(always)]
-    pub fn dec_ref(&self, algebras: &Algebras, id: Id) {
+    pub fn dec_ref(&self, mgrs: &Managers, id: Id) {
         if !id.is_constant() {
-            self.read(algebras).dec_ref(id);
+            self.read(mgrs).dec_ref(id);
         }
     }
 
     /// Releases the partitions at context teardown.
-    pub fn release(&mut self, algebras: &Algebras) {
+    pub fn release(&mut self, mgrs: &Managers) {
         let state = self.shared.get_mut();
         let mut batches = Batches::default();
         // Reclaimed nodes already released their partitions. Every
@@ -671,6 +676,6 @@ impl Store {
                 batches.push(&self.layout, node.value);
             }
         }
-        batches.release(algebras);
+        batches.release(mgrs);
     }
 }

@@ -1,13 +1,15 @@
 //! A scalar backend that uses an independent index during partition operations.
 //!
 //! The fixture records the nonconstant references it hands to its caller.
-//! Internal references belong to the wrapped algebra.
+//! Internal references belong to the wrapped function manager.
 
 use std::cell::Cell;
 use std::ops::ControlFlow;
 use std::sync::{Arc, Mutex};
 
-use sra::backend::{Algebra, Align, Backend, BoolOp, Cursor, Function, MapSpec, Refine, Values};
+use sra::backend::{
+    Align, Backend, BoolOp, Cursor, Function, FunctionManager, MapSpec, Refine, Values,
+};
 use sra::index::Index;
 use sra::scalar::ScalarSort;
 use sra::util::count::Count;
@@ -31,16 +33,16 @@ pub struct Calls {
 
 #[derive(Clone)]
 pub struct Reentrant {
-    algebra: Arc<dyn Algebra>,
+    manager: Arc<dyn FunctionManager>,
     index: Index,
     refs: Arc<Mutex<Vec<Function>>>,
     calls: Arc<Mutex<Calls>>,
 }
 
 impl Reentrant {
-    pub fn new(index: Index, algebra: Box<dyn Algebra>) -> Self {
+    pub fn new(index: Index, mgr: Box<dyn FunctionManager>) -> Self {
         Self {
-            algebra: Arc::from(algebra),
+            manager: Arc::from(mgr),
             index,
             refs: Arc::default(),
             calls: Arc::default(),
@@ -67,23 +69,23 @@ impl Reentrant {
 }
 
 impl Backend for Reentrant {
-    fn bind(self: Arc<Self>, sort: ScalarSort) -> Option<Box<dyn Algebra>> {
-        (sort == BV2).then(|| Box::new((*self).clone()) as Box<dyn Algebra>)
+    fn bind(self: Arc<Self>, sort: ScalarSort) -> Option<Box<dyn FunctionManager>> {
+        (sort == BV2).then(|| Box::new((*self).clone()) as Box<dyn FunctionManager>)
     }
 }
 
-impl Algebra for Reentrant {
+impl FunctionManager for Reentrant {
     fn sort(&self) -> ScalarSort {
-        self.algebra.sort()
+        self.manager.sort()
     }
 
     fn inc_ref(&self, f: Function) {
-        self.algebra.inc_ref(f);
+        self.manager.inc_ref(f);
         self.own(f);
     }
 
     fn dec_ref(&self, f: Function) {
-        self.algebra.dec_ref(f);
+        self.manager.dec_ref(f);
         if !f.is_constant() {
             let mut refs = self.refs.lock().unwrap();
             let i = refs.iter().position(|&root| root == f).unwrap();
@@ -106,35 +108,35 @@ impl Algebra for Reentrant {
     }
 
     fn evaluate(&self, f: Function, value: &[u64]) -> u32 {
-        self.algebra.evaluate(f, value)
+        self.manager.evaluate(f, value)
     }
 
     fn count(&self, p: Function) -> Count {
-        self.algebra.count(p)
+        self.manager.count(p)
     }
 
     fn set(&self, values: &[u64]) -> Function {
-        self.own(self.algebra.set(values))
+        self.own(self.manager.set(values))
     }
 
     fn lt(&self, bound: &[u64]) -> Function {
-        self.own(self.algebra.lt(bound))
+        self.own(self.manager.lt(bound))
     }
 
     fn apply(&self, op: BoolOp, left: Function, right: Function) -> Function {
-        self.own(self.algebra.apply(op, left, right))
+        self.own(self.manager.apply(op, left, right))
     }
 
     fn image(&self, map: &MapSpec, p: Function, q: Function) -> Function {
-        self.own(self.algebra.image(map, p, q))
+        self.own(self.manager.image(map, p, q))
     }
 
     fn preimage(&self, map: &MapSpec, p: Function, q: Function) -> Function {
-        self.own(self.algebra.preimage(map, p, q))
+        self.own(self.manager.preimage(map, p, q))
     }
 
     fn ite(&self, condition: Function, yes: Function, no: Function) -> Function {
-        self.own(self.algebra.ite(condition, yes, no))
+        self.own(self.manager.ite(condition, yes, no))
     }
 
     fn align(
@@ -152,15 +154,15 @@ impl Algebra for Reentrant {
             [0, 1, 2, 3].map(|x| union.contains(&[x])),
             [false, true, true, false]
         );
-        self.own(self.algebra.align(left, right, labels, scratch))
+        self.own(self.manager.align(left, right, labels, scratch))
     }
 
     fn quotient(&self, f: Function, classes: &[u32], scratch: &mut Align) -> Function {
-        self.own(self.algebra.quotient(f, classes, scratch))
+        self.own(self.manager.quotient(f, classes, scratch))
     }
 
     fn cases(&self, default: u32, cases: &[(Function, u32)], labels: &mut Vec<u32>) -> Function {
-        self.own(self.algebra.cases(default, cases, labels))
+        self.own(self.manager.cases(default, cases, labels))
     }
 
     fn values(
@@ -174,7 +176,7 @@ impl Algebra for Reentrant {
         let root = self.index.values(0, &[1], &[self.index.full()]);
         assert!(root.contains(&[1]));
         self.own(
-            self.algebra
+            self.manager
                 .values(default, keys, case_labels, labels, scratch),
         )
     }
@@ -188,7 +190,7 @@ impl Algebra for Reentrant {
         then: &mut dyn FnMut(u32, &mut dyn FnMut() -> Function) -> ControlFlow<()>,
     ) -> ControlFlow<()> {
         self.calls.lock().unwrap().refine += 1;
-        self.algebra.refine(f, p, scratch, select, &mut |i, build| {
+        self.manager.refine(f, p, scratch, select, &mut |i, build| {
             then(i, &mut || {
                 if let Some(run) = ON_CELL.take() {
                     run();
@@ -199,6 +201,6 @@ impl Algebra for Reentrant {
     }
 
     fn members(&self, p: Function) -> Box<dyn Cursor + '_> {
-        self.algebra.members(p)
+        self.manager.members(p)
     }
 }
