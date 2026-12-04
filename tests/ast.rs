@@ -45,12 +45,13 @@ fn sorts_carry_their_scalar_universe() {
 }
 
 #[test]
-fn cloned_contexts_share_declarations() {
+fn moving_a_context_preserves_declaration_identity() {
     let cx = Context::empty();
-    let shared = cx.clone();
+    let empty = cx.sorts().record("Empty", &[]);
+    let moved = cx;
     let other = Context::empty();
-    let empty = shared.sorts().record("Empty", &[]);
-    assert_eq!(empty, cx.sorts().record("Empty", &[]));
+    assert_ne!(moved, other);
+    assert_eq!(empty, moved.sorts().record("Empty", &[]));
     assert_ne!(empty, other.sorts().record("Empty", &[]));
 }
 

@@ -7,7 +7,7 @@
 use std::cell::Cell;
 use std::ops::ControlFlow;
 
-use crate::backend::{Align, BoolOp, Function, FunctionManager, Refine, Values};
+use crate::backend::{Align, BoolOp, Function, FunctionGuard, FunctionManager, Refine, Values};
 use crate::idx;
 use crate::util::count::Count;
 use crate::util::dag::{Dag, Exhausted, Grow, Idx, Map, NeedGrowth, Read, Shared, structural_hash};
@@ -32,7 +32,7 @@ impl Id {
     pub const TRUE: Self = Self(1);
 
     #[inline(always)]
-    fn is_constant(self) -> bool {
+    pub fn is_constant(self) -> bool {
         self.0 <= Self::TRUE.0
     }
 }
@@ -51,33 +51,6 @@ impl Node {
         partition: Function::FALSE,
         hole: u32::MAX,
     };
-}
-
-/// Owns a temporary partition or cell until it is transferred or released.
-struct FunctionGuard<'a> {
-    manager: &'a dyn FunctionManager,
-    f: Option<Function>,
-}
-
-impl<'a> FunctionGuard<'a> {
-    fn new(mgr: &'a dyn FunctionManager, f: Function) -> Self {
-        Self {
-            manager: mgr,
-            f: Some(f),
-        }
-    }
-
-    fn function(&self) -> Function {
-        self.f.expect("temporary root must still be owned")
-    }
-}
-
-impl Drop for FunctionGuard<'_> {
-    fn drop(&mut self) {
-        if let Some(f) = self.f {
-            self.manager.dec_ref(f);
-        }
-    }
 }
 
 /// A half-full probe table that numbers children by first appearance.
@@ -406,7 +379,7 @@ impl State {
 /// maintenance, so callers run them outside scalar-store guards.
 pub struct Store {
     /// The registry position of each function manager, in level order.
-    pub layout: Box<[usize]>,
+    layout: Box<[usize]>,
     shared: Shared<State>,
 }
 
@@ -425,6 +398,11 @@ impl Store {
             layout,
             shared: Shared::new(Dag::with_capacity(nodes, edges, [Node::TERMINAL; 2])),
         }
+    }
+
+    /// The registry positions in physical level order.
+    pub fn layout(&self) -> &[usize] {
+        &self.layout
     }
 
     #[inline(always)]
