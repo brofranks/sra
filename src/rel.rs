@@ -1,11 +1,14 @@
-//! Stored sets and binary relations over native indexes.
+//! Materialized sets and binary relations in a client-owned [`Context`].
+//!
+//! Each [`Rel`] owns one external reference into its physical index.
+//! Insertion and [`Rel::build`] install finished native roots.
 
 use std::cmp::Ordering;
 use std::ops::Range;
 use std::sync::Arc;
 
-use crate::backend::BoolOp;
-use crate::context::{Context, Predicate};
+use crate::backend::{Function, FunctionGuard};
+use crate::context::{self, Context, ManagerId, Root};
 use crate::index::{Index, IndexRoot};
 use crate::row::{self, Domain, IntoRow, Row, RowSink};
 use crate::scalar::compare;
@@ -25,18 +28,21 @@ pub enum Universe {
 /// A subidentity over an n-column row stores n columns shared by both
 /// endpoints. A general relation stores its domain columns followed by its
 /// range columns. Every row position has its own coordinate. Additional
-/// equalities live in the root, never in storage aliases. Cloning shares the
-/// immutable index root.
+/// equalities live in the root, never in storage aliases. Retaining a
+/// snapshot shares its immutable index root. Release it through
+/// [`Self::release`]. Discarding it leaves its node reachable until context
+/// teardown. Operations on an existing relation panic if `cx` is another
+/// context.
 ///
 /// Insertion and membership take one row for a set or the normalized product
 /// of the domain and range for a binary relation. Anonymous products flatten,
 /// the empty product contributes no components, and named records keep their
 /// member grouping. A relation from unit to a record with two four-bit fields
 /// takes `(1, 2)`.
-#[must_use = "relation operations return a new relation"]
-#[derive(Clone, Debug)]
+#[must_use = "release a stored relation through its context"]
+#[derive(Debug)]
 pub struct Rel {
-    /// The relation's owned root, shared by clones.
+    /// The relation's independently releasable root snapshot.
     root: IndexRoot,
     /// The row used for packing and for the physical index layout.
     args: Row,
@@ -48,41 +54,95 @@ pub struct Rel {
 }
 
 impl Rel {
-    fn empty(cx: &Context, args: Row, endpoints: Option<(Row, Row)>) -> Self {
+    fn assemble(
+        cx: &Context,
+        domain: Row,
+        range: Row,
+        universe: Universe,
+        finish: impl FnOnce(&Row) -> IndexRoot,
+    ) -> Self {
+        let (args, endpoints) = match universe {
+            Universe::Binary => (
+                Row::product(cx, &[&domain, &range]),
+                Some(Arc::new((domain, range))),
+            ),
+            Universe::Set => {
+                cx.sorts().check(domain.sort());
+                cx.sorts().check(range.sort());
+                assert!(
+                    domain.sort() == range.sort() && domain.managers() == range.managers(),
+                    "a set requires identical endpoint sorts and columns"
+                );
+                (domain, None)
+            }
+        };
         Self {
-            root: Index::new(cx, args.managers()).empty(),
+            root: finish(&args),
             args,
-            endpoints: endpoints.map(Arc::new),
+            endpoints,
         }
     }
 
-    /// The empty binary relation of `cx`, with independently bound domain
-    /// and range occurrences.
+    /// Transfers a finished physical root into a stored relation.
+    ///
+    /// This is the boundary where a natively built root, such as a Boolean
+    /// combination of stored roots, becomes a relation. A native root
+    /// carries its physical layout. The caller supplies its logical meaning,
+    /// and distinct declarations may share a layout. A set stores the shared
+    /// endpoint coordinates once. A binary relation stores the domain
+    /// followed by the range. A successful transfer leaves the supplied root
+    /// empty.
+    ///
+    /// Native Boolean operations check the shared physical layout. The
+    /// caller checks the logical compatibility of both operands. Complement
+    /// uses the entire declared universe, including tuples excluded by
+    /// equalities in the root.
     ///
     /// # Panics
     ///
-    /// Panics if an endpoint belongs to another context or has an unbound
-    /// leaf.
-    pub fn new(cx: &Context, domain: impl Domain, range: impl Domain) -> Self {
-        let (domain, range) = (domain.row(cx), range.row(cx));
-        let args = Row::product(cx, &[&domain, &range]);
-        Self::empty(cx, args, Some((domain, range)))
+    /// Panics if an endpoint or root belongs to another context, the set
+    /// endpoints differ, or the physical columns differ from the declared
+    /// layout. The caller still owns the original root on failure.
+    pub fn build(
+        cx: &Context,
+        domain: Row,
+        range: Row,
+        universe: Universe,
+        root: &mut IndexRoot,
+    ) -> Self {
+        Self::assemble(cx, domain, range, universe, |args| {
+            context::take_root(cx, root, args.managers())
+        })
     }
 
-    /// The empty subidentity over one bound row of `cx`.
+    fn empty(cx: &Context, domain: Row, range: Row, universe: Universe) -> Self {
+        Self::assemble(cx, domain, range, universe, |args| {
+            Index::new(cx, args.managers()).empty(cx)
+        })
+    }
+
+    /// The empty binary relation with independent domain and range rows.
+    ///
+    /// # Panics
+    ///
+    /// Panics if an endpoint belongs to another context or has an unbound leaf.
+    pub fn new(cx: &Context, domain: impl Domain, range: impl Domain) -> Self {
+        Self::empty(cx, domain.row(cx), range.row(cx), Universe::Binary)
+    }
+
+    /// The empty subidentity over one bound row.
     ///
     /// Both endpoints name the same columns.
     ///
     /// # Panics
     ///
-    /// Panics if `row` belongs to another context or has an unbound leaf.
+    /// Panics if the row belongs to another context or has an unbound leaf.
     pub fn new_set(cx: &Context, row: impl Domain) -> Self {
         let row = row.row(cx);
-        cx.sorts().check(row.sort());
-        Self::empty(cx, row, None)
+        Self::empty(cx, row.clone(), row, Universe::Set)
     }
 
-    /// The stored tuple set in its physical index.
+    /// The retained tuple set in its physical index.
     pub const fn root(&self) -> &IndexRoot {
         &self.root
     }
@@ -106,32 +166,15 @@ impl Rel {
         }
     }
 
-    #[inline(always)]
-    fn with_root(&self, root: IndexRoot) -> Self {
-        Self {
-            root,
-            args: self.args.clone(),
-            endpoints: self.endpoints.clone(),
-        }
-    }
-
-    /// An empty relation with the same owner, field storage, and endpoint
-    /// universe.
-    ///
-    /// Retains the shared index and its layout.
-    pub fn empty_like(&self) -> Self {
-        self.with_root(self.root.index().empty())
-    }
-
     /// The exact cardinality of the stored pair set.
-    pub fn count(&self) -> Count {
-        self.root.count()
+    pub fn count(&self, cx: &Context) -> Count {
+        self.root.count(cx)
     }
 
     /// Whether the relation holds nothing.
     #[inline(always)]
-    pub fn is_empty(&self) -> bool {
-        self.root.is_empty()
+    pub fn is_empty(&self, cx: &Context) -> bool {
+        self.root.is_empty(cx)
     }
 
     /// Whether a ground row or pair belongs to this relation.
@@ -142,43 +185,10 @@ impl Rel {
     ///
     /// Panics if `args` does not match the argument row in shape or sorts, or
     /// holds a predicate.
-    pub fn contains(&self, args: impl IntoRow) -> bool {
-        let cx = self.root.index().context();
+    pub fn contains(&self, cx: &Context, args: impl IntoRow) -> bool {
         let mut logical = Vec::new();
         row::append(cx, args, &self.args, &mut logical);
-        self.root.contains(&logical)
-    }
-
-    /// The eager Boolean combination of two relations over one shared index.
-    ///
-    /// Here `AndNot` is plain set difference over the shared index.
-    ///
-    /// # Panics
-    ///
-    /// Panics if the endpoints differ in logical sort, declared universe, or
-    /// physical columns.
-    pub fn apply(&self, op: BoolOp, other: &Self) -> Self {
-        assert!(
-            self.domain().sort() == other.domain().sort()
-                && self.range().sort() == other.range().sort(),
-            "relation endpoints have different logical sorts"
-        );
-        assert_eq!(
-            self.universe(),
-            other.universe(),
-            "relation operations require the same set or binary universe"
-        );
-        self.with_root(self.root.apply(op, &other.root))
-    }
-
-    /// The pairs this relation does not hold, relative to its columns' exact
-    /// logical universes.
-    ///
-    /// A subidentity uses the whole row universe. A general relation uses
-    /// the domain-range product. Equalities between coordinates constrain
-    /// the root and are negated along with its other contents.
-    pub fn not(&self) -> Self {
-        self.with_root(self.root.not())
+        self.root.contains(cx, &logical)
     }
 
     /// Adds one row through [`Self::insert_rows`].
@@ -187,8 +197,8 @@ impl Rel {
     ///
     /// Panics as [`Self::insert_rows`] does.
     #[inline(always)]
-    pub fn insert(&mut self, args: impl IntoRow) {
-        self.insert_rows(std::iter::once(args));
+    pub fn insert(&mut self, cx: &Context, args: impl IntoRow) {
+        self.insert_rows(cx, std::iter::once(args));
     }
 
     /// Adds rows built from values and scalar predicates.
@@ -203,28 +213,30 @@ impl Rel {
     /// # Panics
     ///
     /// Panics if a row does not match the argument row in shape or sorts.
-    /// Each predicate must belong to this relation's context and use its
-    /// destination column's function manager.
-    pub fn insert_rows(&mut self, rows: impl IntoIterator<Item = impl IntoRow>) {
-        #[derive(Default)]
-        struct Batch {
+    /// Each predicate must belong to its destination column's function manager.
+    /// A panic while reading rows or building the replacement leaves the
+    /// previous root installed.
+    pub fn insert_rows(&mut self, cx: &Context, rows: impl IntoIterator<Item = impl IntoRow>) {
+        struct Batch<'a> {
+            cx: &'a Context,
             words: Vec<u64>,
-            predicates: Vec<(usize, Predicate)>,
+            predicates: Vec<(usize, FunctionGuard<'a>)>,
         }
-        impl RowSink for Batch {
+        impl RowSink for Batch<'_> {
             fn words(&mut self) -> &mut Vec<u64> {
                 &mut self.words
             }
-            fn predicates(&mut self) -> Option<&mut Vec<(usize, Predicate)>> {
-                Some(&mut self.predicates)
+            fn predicate(&mut self, offset: usize, id: ManagerId, f: Function) {
+                self.predicates
+                    .push((offset, FunctionGuard::retain(self.cx.resolve(id), f)));
             }
         }
-        impl Batch {
-            fn predicate_at(&self, offset: usize) -> Option<&Predicate> {
+        impl Batch<'_> {
+            fn predicate_at(&self, offset: usize) -> Option<Function> {
                 self.predicates
                     .binary_search_by_key(&offset, |(i, _)| *i)
                     .ok()
-                    .map(|i| &self.predicates[i].1)
+                    .map(|i| self.predicates[i].1.function())
             }
 
             fn compare(&self, a: usize, b: usize, c: &Range<usize>) -> Ordering {
@@ -236,24 +248,26 @@ impl Rel {
                         &self.words[a + c.start..a + c.end],
                         &self.words[b + c.start..b + c.end],
                     ),
-                    (Some(p), Some(q)) => p.function().cmp(&q.function()),
+                    (Some(p), Some(q)) => p.cmp(&q),
                     (None, Some(_)) => Ordering::Less,
                     (Some(_), None) => Ordering::Greater,
                 }
             }
         }
 
-        let cx = self.root.index().context();
-        let mut batch = Batch::default();
+        let mut batch = Batch {
+            cx,
+            words: Vec::new(),
+            predicates: Vec::new(),
+        };
         if !row::append_rows(cx, rows, &self.args, &mut batch) {
             return;
         }
-        let index = self.root.index();
         // The word range of each column.
-        let mut spans = Vec::with_capacity(index.arity());
+        let mut spans = Vec::with_capacity(self.args.managers().len());
         let mut stride = 0;
-        for j in 0..index.arity() {
-            let words = cx.resolve(index.manager(j)).sort().words();
+        for &id in self.args.managers() {
+            let words = cx.resolve(id).sort().words();
             spans.push(stride..stride + words);
             stride += words;
         }
@@ -305,27 +319,27 @@ impl Rel {
         /// Each column reuses its buffers across prefixes. Its remaining rows
         /// resume after the child of the pending key has been built.
         #[derive(Default)]
-        struct Frame<'a> {
+        struct Frame<'a, 's> {
             rest: &'a [usize],
             key: &'a [u64],
-            predicate: Option<&'a Predicate>,
+            predicate: Option<Function>,
             keys: Vec<u64>,
-            children: Vec<IndexRoot>,
+            children: Vec<Root<'s>>,
             /// A binary counter of symbolic branches.
             ///
             /// Occupied slot `i` holds the union of `2^i` branches, so `k`
             /// branches of similar size cost `O(log k)` rounds of pairwise
             /// unions.
-            branches: Vec<Option<IndexRoot>>,
+            branches: Vec<Option<Root<'s>>>,
         }
 
-        impl Frame<'_> {
+        impl<'s> Frame<'_, 's> {
             /// Adds a symbolic branch to the balanced union.
             #[inline(always)]
-            fn push_branch(&mut self, mut value: IndexRoot) {
+            fn push_branch(&mut self, mut value: Root<'s>) {
                 for slot in &mut self.branches {
                     match slot.take() {
-                        Some(left) => value = left.apply(BoolOp::Or, &value),
+                        Some(left) => value = left.union(&value),
                         None => {
                             *slot = Some(value);
                             return;
@@ -336,9 +350,9 @@ impl Rel {
             }
 
             /// Unions the pending branches and ground points, emptying their buffers.
-            fn finish(&mut self, index: &Index, level: usize) -> IndexRoot {
+            fn finish(&mut self, roots: &Root<'s>, level: usize) -> Root<'s> {
                 let points = (!self.keys.is_empty()).then(|| {
-                    let points = index.values(level, &self.keys, &self.children);
+                    let points = roots.values(level, &self.keys, &self.children);
                     // Keep the children owned until values has retained the result.
                     self.keys.clear();
                     self.children.clear();
@@ -350,57 +364,91 @@ impl Rel {
                     .flatten()
                     // Union the points after every symbolic branch.
                     .chain(points)
-                    .reduce(|a, b| a.apply(BoolOp::Or, &b))
-                    .unwrap_or_else(|| index.empty())
+                    .reduce(|a, b| a.union(&b))
+                    .unwrap_or_else(|| roots.empty())
             }
         }
 
-        let mut frames: Vec<Frame> = (0..spans.len()).map(|_| Frame::default()).collect();
-        let mut level = 0;
-        let mut rows = offsets.as_slice();
-        let contribution = loop {
-            let child = if level == spans.len() {
-                index.full()
-            } else {
-                let span = &spans[level];
-                let frame = &mut frames[level];
-                if let Some((&first, tail)) = rows.split_first() {
-                    let len = 1 + tail
-                        .iter()
-                        .take_while(|&&next| batch.compare(first, next, span).is_eq())
-                        .count();
-                    let (group, rest) = rows.split_at(len);
-                    let start = first + span.start;
-                    let predicate = batch.predicate_at(start);
-                    if predicate.is_some_and(|p| p.function().is_f()) {
-                        rows = rest;
+        context::extend_root(cx, &mut self.root, |roots| {
+            let mut frames: Vec<_> = spans.iter().map(|_| Frame::default()).collect();
+            let mut level = 0;
+            let mut rows = offsets.as_slice();
+            let contribution = loop {
+                let child = if level == spans.len() {
+                    roots.full()
+                } else {
+                    let span = &spans[level];
+                    let frame = &mut frames[level];
+                    if let Some((&first, tail)) = rows.split_first() {
+                        let len = 1 + tail
+                            .iter()
+                            .take_while(|&&next| batch.compare(first, next, span).is_eq())
+                            .count();
+                        let (group, rest) = rows.split_at(len);
+                        let start = first + span.start;
+                        let predicate = batch.predicate_at(start);
+                        if predicate.is_some_and(Function::is_f) {
+                            rows = rest;
+                            continue;
+                        }
+                        frame.rest = rest;
+                        frame.key = &batch.words[start..start + span.len()];
+                        frame.predicate = predicate;
+                        rows = group;
+                        level += 1;
                         continue;
                     }
-                    frame.rest = rest;
-                    frame.key = &batch.words[start..start + span.len()];
-                    frame.predicate = predicate;
-                    rows = group;
-                    level += 1;
+                    frame.finish(roots, level)
+                };
+                if level == 0 {
+                    break child;
+                }
+                level -= 1;
+                let frame = &mut frames[level];
+                rows = frame.rest;
+                if child.is_empty() {
                     continue;
                 }
-                frame.finish(index, level)
+                if let Some(f) = frame.predicate {
+                    frame.push_branch(child.case(level, f));
+                } else {
+                    frame.keys.extend_from_slice(frame.key);
+                    frame.children.push(child);
+                }
             };
-            if level == 0 {
-                break child;
-            }
-            level -= 1;
-            let frame = &mut frames[level];
-            rows = frame.rest;
-            if child.is_empty() {
-                continue;
-            }
-            if let Some(p) = frame.predicate {
-                frame.push_branch(index.cases(level, &index.empty(), &[(p, &child)]));
-            } else {
-                frame.keys.extend_from_slice(frame.key);
-                frame.children.push(child);
-            }
-        };
-        self.root = self.root.apply(BoolOp::Or, &contribution);
+            // Finish cleanup that can call a backend before extend_root installs
+            // the replacement and releases the old root.
+            drop(frames);
+            drop(batch);
+            contribution
+        });
+    }
+
+    /// Retains an independent reference to this relation's current snapshot.
+    pub fn retain(&self, cx: &Context) -> Self {
+        Self {
+            root: self.root.retain(cx),
+            args: self.args.clone(),
+            endpoints: self.endpoints.clone(),
+        }
+    }
+
+    /// Releases this relation's reference to its stored root.
+    ///
+    /// ```compile_fail,E0382
+    /// use sra::{context::Context, rel::Rel};
+    ///
+    /// fn use_after_release(cx: &Context, rel: Rel) {
+    ///     rel.release(cx);
+    ///     let _ = rel.count(cx);
+    /// }
+    /// ```
+    ///
+    /// # Panics
+    ///
+    /// Panics if `cx` is another context. The relation is consumed, and its
+    /// root stays retained until the owning context is dropped.
+    pub fn release(self, cx: &Context) {
+        self.root.release(cx);
     }
 }

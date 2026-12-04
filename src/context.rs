@@ -1,36 +1,45 @@
-//! Shared ownership of logical sorts, backends, function managers, and
-//! predicates.
+//! Context ownership of logical sorts, backends, function managers, and
+//! retained roots.
 //!
 //! A [`Context`] interns one bound manager per registered backend and scalar
-//! sort and identifies it by a [`ManagerId`]. A [`Predicate`] retains the
-//! context and its root in that manager. A field binding records the manager
-//! selected for a scalar record member.
+//! sort and identifies it by a [`ManagerId`]. A field binding records the
+//! manager selected for a scalar record member. These identities carry no
+//! ownership. A stored [`Rel`](crate::rel::Rel) keeps a materialized root
+//! in this arena.
 
 use std::collections::HashMap;
 use std::fmt;
 use std::sync::{Arc, Mutex};
 
 use crate::ast::{FuncDecl, Sorts};
-use crate::backend::{Backend, BoolOp, Function, FunctionManager};
+use crate::backend::{Backend, FunctionManager};
 use crate::bdd::BddStore;
 use crate::index_store::Store;
 use crate::scalar::ScalarSort;
 use crate::sparse::SparseStore;
-use crate::util::count::Count;
 
 pub mod index;
+pub(super) use index::build::{Root, extend_root, take_root};
 
 /// The ID of a function manager bound to one scalar sort within a context.
 ///
-/// Equal IDs identify the same root namespace. Predicate operations require
-/// all operands to belong to the same manager.
+/// Equal IDs identify the same root namespace. The binding interprets each
+/// native function token it produces.
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub struct ManagerId {
     context: u64,
     index: usize,
 }
 
-struct ContextData {
+/// A client-owned arena for declarations, function managers, and relation
+/// storage.
+///
+/// Backend registration and field binding require exclusive access.
+/// Operations and concurrent evaluations borrow the context. Dropping it
+/// releases the partitions of nodes still stored, including nodes kept
+/// reachable by discarded handles. Drop the context outside scalar-store
+/// guards.
+pub struct Context {
     sorts: Sorts,
     fields: HashMap<FuncDecl, ManagerId>,
     // Indexes release their partitions before function managers and backends drop.
@@ -43,232 +52,63 @@ struct ContextData {
     backends: Vec<(Box<str>, Arc<dyn Backend>)>,
 }
 
-impl Drop for ContextData {
-    fn drop(&mut self) {
-        let indexes = self
-            .indexes
-            .get_mut()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        // Every index drops its store handle before its context. All operations
-        // have finished, and the registry is the sole owner of each store.
-        for store in indexes {
-            Arc::get_mut(store)
-                .expect("the registry must own the last store handle")
-                .release(&self.managers);
-        }
-    }
-}
-
-/// One owned root reference to a predicate in a bound manager.
-///
-/// Cloning acquires a reference and dropping releases it. Both may enter the
-/// backend store, so within a selector they are subject to the store access
-/// rules of [`FunctionManager::refine`].
-#[must_use = "predicate operations return a new predicate"]
-#[derive(Debug)]
-pub struct Predicate {
-    cx: Context,
-    manager: ManagerId,
-    function: Function,
-}
-
-impl Predicate {
-    /// The context retaining the predicate's storage.
-    #[inline(always)]
-    pub fn context(&self) -> &Context {
-        &self.cx
-    }
-
-    /// The ID of the function manager interpreting this root.
-    #[inline(always)]
-    pub fn manager(&self) -> ManagerId {
-        self.manager
-    }
-
-    /// The borrowed root token, without acquiring a reference.
-    ///
-    /// Keep this predicate live while borrowing the token. To keep the token
-    /// after dropping the predicate, retain its context, acquire a reference
-    /// with [`FunctionManager::inc_ref`], and release it with
-    /// [`FunctionManager::dec_ref`] on the same manager before releasing the
-    /// context.
-    #[inline(always)]
-    pub fn function(&self) -> Function {
-        self.function
-    }
-
-    /// Whether `value` satisfies the predicate.
-    ///
-    /// # Panics
-    ///
-    /// Panics if `value` does not encode a value of the function manager's
-    /// scalar sort.
-    pub fn contains(&self, value: &[u64]) -> bool {
-        self.cx.resolve(self.manager).evaluate(self.function, value) != 0
-    }
-
-    /// The exact number of accepted scalar values, without enumerating them.
-    pub fn count(&self) -> Count {
-        self.cx.resolve(self.manager).count(self.function)
-    }
-
-    #[inline(always)]
-    fn check_manager(&self, other: &Self) {
-        assert!(
-            self.manager == other.manager,
-            "operands must belong to the same manager"
-        );
-    }
-
-    /// The Boolean combination of this predicate and `other`.
-    ///
-    /// # Panics
-    ///
-    /// Panics if `other` belongs to a different function manager.
-    pub fn apply(&self, op: BoolOp, other: &Self) -> Self {
-        self.check_manager(other);
-        let f = self
-            .cx
-            .resolve(self.manager)
-            .apply(op, self.function, other.function);
-        self.cx.adopt(self.manager, f)
-    }
-
-    /// The intersection with `other`.
-    ///
-    /// # Panics
-    ///
-    /// Panics as [`Self::apply`] does.
-    pub fn and(&self, other: &Self) -> Self {
-        self.apply(BoolOp::And, other)
-    }
-
-    /// The union with `other`.
-    ///
-    /// # Panics
-    ///
-    /// Panics as [`Self::apply`] does.
-    pub fn or(&self, other: &Self) -> Self {
-        self.apply(BoolOp::Or, other)
-    }
-
-    /// The difference from `other`.
-    ///
-    /// # Panics
-    ///
-    /// Panics as [`Self::apply`] does.
-    pub fn difference(&self, other: &Self) -> Self {
-        self.apply(BoolOp::AndNot, other)
-    }
-
-    /// The complement within the function manager's scalar universe.
-    pub fn not(&self) -> Self {
-        let f = self
-            .cx
-            .resolve(self.manager)
-            .apply(BoolOp::AndNot, Function::TRUE, self.function);
-        self.cx.adopt(self.manager, f)
-    }
-
-    /// The predicate selecting `yes` where this predicate holds and `no`
-    /// elsewhere.
-    ///
-    /// # Panics
-    ///
-    /// Panics if either operand belongs to a different function manager.
-    pub fn ite(&self, yes: &Self, no: &Self) -> Self {
-        self.check_manager(yes);
-        self.check_manager(no);
-        let f = self
-            .cx
-            .resolve(self.manager)
-            .ite(self.function, yes.function, no.function);
-        self.cx.adopt(self.manager, f)
-    }
-}
-
-impl Clone for Predicate {
-    fn clone(&self) -> Self {
-        self.cx.resolve(self.manager).inc_ref(self.function);
-        self.cx.adopt(self.manager, self.function)
-    }
-}
-
-impl Drop for Predicate {
-    fn drop(&mut self) {
-        self.cx.resolve(self.manager).dec_ref(self.function);
-    }
-}
-
-/// A shared owner of logical sorts, backends, bound managers, field bindings,
-/// and native indexes.
-///
-/// Clones address the same storage and compare equal. Backend registration
-/// and new bindings require exclusive access so manager resolution stays a
-/// direct lookup during execution. Each live [`Predicate`], [`index::Index`],
-/// and [`index::IndexRoot`] shares its context.
-/// New bindings can be added whenever the context has a sole owner.
-///
-/// Dropping the final owner can enter scalar stores to release partitions
-/// held by the index registry. Drop the final owner outside scalar-store
-/// guards.
-#[derive(Clone)]
-pub struct Context {
-    data: Arc<ContextData>,
-}
-
 impl Context {
     /// An empty context with a fresh identity.
     pub fn empty() -> Self {
         Self {
-            data: Arc::new(ContextData {
-                sorts: Sorts::default(),
-                fields: HashMap::new(),
-                indexes: Mutex::default(),
-                managers: Vec::new(),
-                bindings: Vec::new(),
-                backends: Vec::new(),
-            }),
+            sorts: Sorts::default(),
+            fields: HashMap::new(),
+            indexes: Mutex::default(),
+            managers: Vec::new(),
+            bindings: Vec::new(),
+            backends: Vec::new(),
         }
     }
 
-    /// The logical declaration store shared by this context and its clones.
+    /// The logical declarations owned by this context.
     pub fn sorts(&self) -> &Sorts {
-        &self.data.sorts
-    }
-
-    fn data_mut(&mut self) -> &mut ContextData {
-        Arc::get_mut(&mut self.data).expect("cannot change bindings on a shared context")
+        &self.sorts
     }
 
     /// Registers `backend` under `name`.
     ///
+    /// A resolved function manager borrows the registry through its last use.
+    ///
+    /// ```compile_fail,E0502
+    /// use sra::{backend::Backend, context::{Context, ManagerId}};
+    ///
+    /// fn register(
+    ///     cx: &mut Context, id: ManagerId, backend: impl Backend + 'static,
+    /// ) {
+    ///     let mgr = cx.resolve(id);
+    ///     cx.register_backend("extra", backend);
+    ///     let _ = mgr.sort();
+    /// }
+    /// ```
+    ///
     /// # Panics
     ///
-    /// Panics if `name` is already registered or the context is shared.
+    /// Panics if `name` is already registered.
     pub fn register_backend(&mut self, name: impl Into<Box<str>>, backend: impl Backend + 'static) {
         let name = name.into();
-        let data = self.data_mut();
         assert!(
-            data.backends.iter().all(|(n, _)| *n != name),
+            self.backends.iter().all(|(n, _)| *n != name),
             "backend name {name:?} is already registered"
         );
-        data.backends.push((name, Arc::new(backend)));
+        self.backends.push((name, Arc::new(backend)));
     }
 
     fn backend(&self, name: &str) -> usize {
-        self.data
-            .backends
+        self.backends
             .iter()
             .position(|(n, _)| &**n == name)
             .unwrap_or_else(|| panic!("backend {name:?} is not registered"))
     }
 
     fn bound(&self, backend: usize, sort: ScalarSort) -> Option<ManagerId> {
-        self.data
-            .managers
+        self.managers
             .iter()
-            .zip(&self.data.bindings)
+            .zip(&self.bindings)
             .position(|(a, &b)| b == backend && a.sort() == sort)
             .map(|index| ManagerId {
                 context: self.sorts().id(),
@@ -290,23 +130,22 @@ impl Context {
     ///
     /// # Panics
     ///
-    /// Panics if the backend is unregistered, rejects `sort`, binds a
-    /// different sort, or needs a new binding while the context is shared.
+    /// Panics if the backend is unregistered, rejects `sort`, or binds a
+    /// different sort.
     pub fn bind(&mut self, name: &str, sort: ScalarSort) -> ManagerId {
         let backend = self.backend(name);
         if let Some(id) = self.bound(backend, sort) {
             return id;
         }
-        let data = self.data_mut();
-        let mgr = Arc::clone(&data.backends[backend].1)
+        let mgr = Arc::clone(&self.backends[backend].1)
             .bind(sort)
             .expect("backend must support the requested sort");
         assert!(mgr.sort() == sort, "backend bound a different scalar sort");
-        let index = data.managers.len();
-        data.managers.push(mgr);
-        data.bindings.push(backend);
+        let index = self.managers.len();
+        self.managers.push(mgr);
+        self.bindings.push(backend);
         ManagerId {
-            context: data.sorts.id(),
+            context: self.sorts.id(),
             index,
         }
     }
@@ -326,31 +165,29 @@ impl Context {
     /// scalar record member.
     pub fn field(&self, accessor: FuncDecl) -> Option<ManagerId> {
         self.field_sort(accessor);
-        self.data.fields.get(&accessor).copied()
+        self.fields.get(&accessor).copied()
     }
 
     /// Binds a scalar record member to the named backend.
     ///
-    /// Repeating the same selection returns the original function manager ID,
-    /// including while the context is shared.
+    /// Repeating the same selection returns the original function manager ID.
     ///
     /// # Panics
     ///
     /// Panics if the accessor is invalid as in [`Self::field`], the field is
-    /// bound to another backend, the context is shared when binding a new
-    /// field, or [`Self::bind`] rejects the backend or sort.
+    /// bound to another backend, or [`Self::bind`] rejects the backend or sort.
     pub fn bind_field(&mut self, accessor: FuncDecl, name: &str) -> ManagerId {
         let sort = self.field_sort(accessor);
-        if let Some(&id) = self.data.fields.get(&accessor) {
-            let backend = self.data.bindings[id.index];
+        if let Some(&id) = self.fields.get(&accessor) {
+            let backend = self.bindings[id.index];
             assert!(
-                &*self.data.backends[backend].0 == name,
+                &*self.backends[backend].0 == name,
                 "field is already bound to a different backend"
             );
             return id;
         }
         let id = self.bind(name, sort);
-        self.data_mut().fields.insert(accessor, id);
+        self.fields.insert(accessor, id);
         id
     }
 
@@ -362,77 +199,17 @@ impl Context {
     #[inline(always)]
     pub fn resolve(&self, id: ManagerId) -> &dyn FunctionManager {
         assert!(
-            id.context == self.data.sorts.id(),
+            id.context == self.sorts.id(),
             "manager belongs to another context"
         );
-        self.data.managers[id.index].as_ref()
-    }
-
-    /// The predicate adopting the owned reference to `function` in `mgr`.
-    fn adopt(&self, mgr: ManagerId, function: Function) -> Predicate {
-        Predicate {
-            cx: self.clone(),
-            manager: mgr,
-            function,
-        }
-    }
-
-    /// The empty predicate over `mgr`.
-    ///
-    /// # Panics
-    ///
-    /// Panics if `mgr` belongs to another context.
-    pub fn f(&self, mgr: ManagerId) -> Predicate {
-        self.resolve(mgr);
-        self.adopt(mgr, Function::FALSE)
-    }
-
-    /// The full predicate over `mgr`.
-    ///
-    /// # Panics
-    ///
-    /// Panics if `mgr` belongs to another context.
-    pub fn t(&self, mgr: ManagerId) -> Predicate {
-        self.resolve(mgr);
-        self.adopt(mgr, Function::TRUE)
-    }
-
-    /// The predicate denoting exactly the sorted, distinct `values` packed as
-    /// in [`FunctionManager::set`].
-    ///
-    /// # Panics
-    ///
-    /// Panics if `mgr` belongs to another context or [`FunctionManager::set`]
-    /// rejects `values`.
-    pub fn set(&self, mgr: ManagerId, values: &[u64]) -> Predicate {
-        self.adopt(mgr, self.resolve(mgr).set(values))
-    }
-
-    /// The predicate for the unsigned cut `x < bound` over `mgr`.
-    ///
-    /// # Panics
-    ///
-    /// Panics if `mgr` belongs to another context or [`FunctionManager::lt`]
-    /// rejects the bound or sort.
-    pub fn lt(&self, mgr: ManagerId, bound: &[u64]) -> Predicate {
-        self.adopt(mgr, self.resolve(mgr).lt(bound))
-    }
-
-    /// The predicate `(x & mask) == value` over `mgr`.
-    ///
-    /// # Panics
-    ///
-    /// Panics if `mgr` belongs to another context or
-    /// [`FunctionManager::masked_eq`] rejects the bit test.
-    pub fn masked_eq(&self, mgr: ManagerId, mask: &[u64], value: &[u64]) -> Predicate {
-        self.adopt(mgr, self.resolve(mgr).masked_eq(mask, value))
+        self.managers[id.index].as_ref()
     }
 }
 
 impl fmt::Debug for Context {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Context")
-            .field("id", &self.data.sorts.id())
+            .field("id", &self.sorts.id())
             .finish_non_exhaustive()
     }
 }
@@ -450,8 +227,26 @@ impl Default for Context {
 
 impl PartialEq for Context {
     fn eq(&self, other: &Self) -> bool {
-        Arc::ptr_eq(&self.data, &other.data)
+        self.sorts.id() == other.sorts.id()
     }
 }
 
 impl Eq for Context {}
+
+impl Drop for Context {
+    fn drop(&mut self) {
+        let indexes = self
+            .indexes
+            .get_mut()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        // Public handles contain only IDs. Operations borrow the context and
+        // keep their store handles private, so only the registry still owns
+        // each store. Even nodes with outstanding references release their
+        // partitions here.
+        for store in indexes {
+            Arc::get_mut(store)
+                .expect("the registry must own the last store handle")
+                .release(&self.managers);
+        }
+    }
+}

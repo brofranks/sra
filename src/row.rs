@@ -9,7 +9,8 @@ use std::iter;
 use std::sync::Arc;
 
 use crate::ast::{FuncDecl, Sort, SortKind, Sorts};
-use crate::context::{Context, ManagerId, Predicate};
+use crate::backend::Function;
+use crate::context::{Context, ManagerId};
 use crate::scalar::ScalarSort;
 
 const DEFAULT_BACKEND: &str = "sparse";
@@ -152,8 +153,7 @@ impl Row {
     ///
     /// # Panics
     ///
-    /// Panics if the source is foreign, a needed backend binding fails, or a
-    /// new binding is needed while the context is shared.
+    /// Panics if the source is foreign or a needed backend binding fails.
     pub fn bind(cx: &mut Context, source: impl Into<Source>) -> Self {
         let (sort, mut leaves) = Leaves::new(cx.sorts(), source.into());
         Self::collect(
@@ -318,10 +318,17 @@ impl RowRef<'_> {
 /// members.
 ///
 /// Word slices encode one scalar, never an implicit list of columns. Packing
-/// borrows values so predicates can reuse literals and collections without
-/// cloning. Implementations append canonical little-endian words or scalar
-/// predicates without modifying existing output. The consuming sink
-/// determines whether symbolic inputs are allowed.
+/// borrows values so a caller can lend a native predicate to several rows.
+/// Implementations append canonical little-endian words or scalar predicates
+/// without modifying existing output. The consuming sink determines whether
+/// symbolic inputs are allowed.
+///
+/// A pair `(ManagerId, Function)` supplies one native Boolean predicate.
+/// Its owner keeps it referenced in that binding through the sink call.
+/// Copying the pair acquires nothing. The owner releases its reference
+/// through the same function manager. Context teardown releases index
+/// partitions, but cannot recover an abandoned scalar reference in an
+/// external backend.
 pub trait IntoRow {
     /// Number of components after flattening anonymous products; named
     /// records count as one.
@@ -359,17 +366,25 @@ pub trait IntoRow {
 /// Output of row conversion.
 ///
 /// A sink stores packed words and, if it is symbolic, predicates. Packing
-/// reserves each predicate's scalar word span and retains the predicate at
-/// that span's starting offset. Ground sinks have no predicate list, so
-/// packing a predicate into one panics.
+/// reserves each predicate's scalar word span and emits the predicate at
+/// that span's starting offset. Each symbolic sink retains what it needs.
 pub trait RowSink {
     /// The packed words appended so far.
     fn words(&mut self) -> &mut Vec<u64>;
 
-    /// The predicates retained so far, each with the word offset it starts
-    /// at, or `None` for a ground sink.
-    fn predicates(&mut self) -> Option<&mut Vec<(usize, Predicate)>> {
-        None
+    /// Receives a live Boolean predicate in its destination column.
+    ///
+    /// The adapter emits predicates in increasing order of their absolute scalar
+    /// word offsets. The offset names a position in the completed row. The
+    /// adapter may append the corresponding words before or after this call.
+    /// The token is borrowed through this call. A sink that needs it longer
+    /// must acquire its own reference in the indicated binding.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the sink requires ground values.
+    fn predicate(&mut self, _offset: usize, _column: ManagerId, _root: Function) {
+        panic!("row arguments must be ground values");
     }
 }
 
@@ -399,8 +414,8 @@ pub fn append(cx: &Context, args: impl IntoRow, row: &Row, out: &mut impl RowSin
 ///
 /// Panics if the row belongs to another context or the appended words do
 /// not encode exactly its scalar values. Passing any predicate to a ground
-/// sink also panics. In a symbolic sink each predicate must match its
-/// destination offset, context, and function manager.
+/// sink also panics. Each adapter-supplied column ID must match the column
+/// at its declared word offset.
 ///
 /// A panic can leave a partially written or invalid row in `out` after the
 /// rows already appended.
@@ -418,11 +433,50 @@ pub fn append_rows(
         managers: row.managers(),
         members: &members,
     };
+    // Validate predicates while the adapter still lends them to the sink.
+    // Erase the downstream sink so adapters can recursively call append
+    // with the same checked sink type at every depth.
+    struct Checked<'a> {
+        out: &'a mut dyn RowSink,
+        cx: &'a Context,
+        columns: &'a [ManagerId],
+        offset: usize,
+    }
+
+    impl RowSink for Checked<'_> {
+        #[inline(always)]
+        fn words(&mut self) -> &mut Vec<u64> {
+            self.out.words()
+        }
+
+        fn predicate(&mut self, offset: usize, column: ManagerId, root: Function) {
+            while let Some((&id, rest)) = self.columns.split_first() {
+                let start = self.offset;
+                self.offset += self.cx.resolve(id).sort().words();
+                self.columns = rest;
+                if offset < self.offset {
+                    assert_eq!(offset, start, "predicate must start at a scalar boundary");
+                    assert_eq!(column, id, "predicate uses an incompatible manager");
+                    self.out.predicate(offset, id, root);
+                    return;
+                }
+            }
+            panic!("row arguments have misplaced predicates");
+        }
+    }
+
     let mut any = false;
     for args in rows {
         let start = out.words().len();
-        let mut p = out.predicates().map_or(0, |v| v.len());
-        args.append(view, out);
+        args.append(
+            view,
+            &mut Checked {
+                out,
+                cx,
+                columns: row.managers(),
+                offset: start,
+            },
+        );
         let mut i = start;
         for column in row.managers() {
             let sort = cx.resolve(*column).sort();
@@ -434,31 +488,9 @@ pub fn append_rows(
                 sort.accepts(&out.words()[i..i + sort.words()]),
                 "row value does not encode its scalar sort"
             );
-            if let Some((offset, predicate)) = out
-                .predicates()
-                .and_then(|v| v.get(p))
-                .filter(|(offset, _)| *offset < i + sort.words())
-            {
-                assert_eq!(*offset, i, "predicate must start at a scalar boundary");
-                assert!(
-                    predicate.context() == cx,
-                    "predicate belongs to another context"
-                );
-                assert_eq!(
-                    predicate.manager(),
-                    *column,
-                    "predicate uses an incompatible manager"
-                );
-                p += 1;
-            }
             i += sort.words();
         }
         assert_eq!(i, out.words().len(), "row arguments have too many words");
-        assert_eq!(
-            p,
-            out.predicates().map_or(0, |v| v.len()),
-            "row arguments have misplaced predicates"
-        );
         any = true;
     }
     any
@@ -561,24 +593,18 @@ impl<const N: usize> IntoRow for [u64; N] {
     }
 }
 
-/// Appends `p` as the predicate over `column` of `cx`, reserving its scalar
-/// span.
-fn predicate(p: &Predicate, cx: &Context, column: ManagerId, out: &mut impl RowSink) {
-    assert!(p.context() == cx, "predicate belongs to another context");
-    assert_eq!(
-        p.manager(),
-        column,
-        "predicate uses an incompatible manager"
-    );
+/// Reserves the scalar span and lends its native predicate to the sink.
+fn predicate(p: &(ManagerId, Function), cx: &Context, column: ManagerId, out: &mut impl RowSink) {
     let i = out.words().len();
-    out.predicates()
-        .expect("row arguments must be ground values")
-        .push((i, p.clone()));
-    out.words()
-        .resize(i + p.context().resolve(p.manager()).sort().words(), 0);
+    assert_eq!(p.0, column, "predicate uses an incompatible manager");
+    // Resolving the column first rejects a foreign manager before the sink
+    // receives its token.
+    let len = cx.resolve(column).sort().words();
+    out.predicate(i, column, p.1);
+    out.words().resize(i + len, 0);
 }
 
-impl IntoRow for Predicate {
+impl IntoRow for (ManagerId, Function) {
     fn append(&self, row: RowRef<'_>, out: &mut impl RowSink) {
         // Rejects aggregate destinations, including one-member records.
         row.sort.scalar();
@@ -642,8 +668,8 @@ macro_rules! predicate_args {
         }
     };
 }
-predicate_args!(Predicate);
-predicate_args!(&Predicate);
+predicate_args!((ManagerId, Function));
+predicate_args!(&(ManagerId, Function));
 
 impl IntoRow for () {
     fn arity(&self) -> usize {

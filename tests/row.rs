@@ -7,8 +7,9 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::Arc;
 
 use sra::ast::Sort;
+use sra::backend::Function;
 use sra::bdd::BddStore;
-use sra::context::{Context, Predicate};
+use sra::context::{Context, ManagerId};
 use sra::row::{self, IntoRow, Row, RowRef, RowSink};
 use sra::sparse::SparseStore;
 
@@ -120,30 +121,27 @@ fn binding_one_accessor_leaves_its_sibling_available_for_configuration() {
     assert_eq!(first.managers(), [sparse]);
     assert_eq!(cx.field(dst), None);
 
-    let shared = cx.clone();
     rejects("row field must be bound", || {
-        Row::of(&shared, pair);
+        Row::of(&cx, pair);
     });
     // The sparse function manager was created through a named field. Anonymous
-    // occurrences can already use it while setup is closed.
-    assert_eq!(Row::of(&shared, a).managers(), [sparse]);
+    // occurrences can already use it before the sibling field is bound.
+    assert_eq!(Row::of(&cx, a).managers(), [sparse]);
     assert_eq!(Row::bind(&mut cx, a).managers(), [sparse]);
-    assert_eq!(Row::of(&shared, projection).managers(), [sparse]);
+    assert_eq!(Row::of(&cx, projection).managers(), [sparse]);
     assert_eq!(cx.field(dst), None);
-    drop(shared);
 
     let bdd = cx.bind_field(dst, "bdd");
-    let shared = cx.clone();
     let mut row = Row::bind(&mut cx, ctor);
     assert_eq!(row.sort(), pair);
     assert_eq!(row.managers(), [sparse, bdd]);
-    assert_eq!(Row::of(&shared, pair).managers(), row.managers());
-    assert_eq!(Row::of(&shared, dst).managers(), [bdd]);
-    row.coerce(&shared, args);
+    assert_eq!(Row::of(&cx, pair).managers(), row.managers());
+    assert_eq!(Row::of(&cx, dst).managers(), [bdd]);
+    row.coerce(&cx, args);
     assert_eq!(row.sort(), args);
     assert_eq!(row.managers(), [sparse, bdd]);
-    assert_eq!(Row::of(&shared, args).managers(), [sparse, sparse]);
-    row.coerce(&shared, pair);
+    assert_eq!(Row::of(&cx, args).managers(), [sparse, sparse]);
+    row.coerce(&cx, pair);
     assert_eq!(row.sort(), pair);
 }
 
@@ -280,11 +278,11 @@ fn words(cx: &Context, row: &Row, args: impl IntoRow) -> Vec<u64> {
     out
 }
 
-/// A sink that retains predicates beside the words.
+/// A symbolic sink recording the checked column and offset of each predicate.
 #[derive(Default)]
 struct Symbolic {
     words: Vec<u64>,
-    predicates: Vec<(usize, Predicate)>,
+    predicates: Vec<(usize, ManagerId)>,
 }
 
 impl RowSink for Symbolic {
@@ -292,8 +290,8 @@ impl RowSink for Symbolic {
         &mut self.words
     }
 
-    fn predicates(&mut self) -> Option<&mut Vec<(usize, Predicate)>> {
-        Some(&mut self.predicates)
+    fn predicate(&mut self, offset: usize, id: ManagerId, _: Function) {
+        self.predicates.push((offset, id));
     }
 }
 
@@ -306,6 +304,62 @@ fn symbolic(cx: &Context, row: &Row, args: impl IntoRow) -> (Vec<u64>, Vec<usize
 }
 
 // --- custom adapters are checked at the boundary ----------------------------
+
+/// Delegates to the public packing boundary before emitting a raw predicate.
+struct Nested<'a> {
+    child: &'a Row,
+    depth: usize,
+    id: ManagerId,
+}
+
+impl IntoRow for Nested<'_> {
+    fn append(&self, row: RowRef<'_>, out: &mut impl RowSink) {
+        if self.depth == 0 {
+            let offset = out.words().len();
+            out.words().push(0);
+            out.predicate(offset, self.id, Function::TRUE);
+        } else {
+            let child = Self {
+                depth: self.depth - 1,
+                ..*self
+            };
+            row::append(row.cx, child, self.child, out);
+        }
+    }
+}
+
+#[test]
+fn recursive_delegation_checks_each_row_and_delivers_the_predicate_once() {
+    let mut cx = tiny();
+    let wide = bv(&mut cx, 70);
+    let narrow = bv(&mut cx, 4);
+    let pair = Row::product(&cx, &[&wide, &narrow]);
+    let sparse = narrow.managers()[0];
+    let bdd = cx.bind("bdd", narrow.sort().scalar());
+    let other = Row::new(&cx, narrow.sort(), Arc::from([bdd]), 0);
+    let append = |out: &mut Symbolic, child: &Row, id| {
+        let nested = Nested {
+            child,
+            depth: 8,
+            id,
+        };
+        row::append(&cx, ([7u64, 1], nested), &pair, out);
+    };
+
+    let mut out = Symbolic::default();
+    append(&mut out, &narrow, sparse);
+    assert_eq!(out.words, [7, 1, 0]);
+    assert_eq!(out.predicates, [(2, sparse)]);
+
+    // The first token fits only the outer row, the second only the child.
+    for id in [sparse, bdd] {
+        let mut out = Symbolic::default();
+        rejects("predicate uses an incompatible manager", || {
+            append(&mut out, &other, id);
+        });
+        assert!(out.predicates.is_empty());
+    }
+}
 
 /// Appends whatever words it is given, so the boundary checks see malformed
 /// output.
@@ -342,12 +396,12 @@ fn adapter_words_outside_the_sort_are_rejected() {
 }
 
 /// Emits a predicate in the middle of a two-word scalar.
-struct Misplaced(Predicate);
+struct Misplaced;
 
 impl IntoRow for Misplaced {
-    fn append(&self, _: RowRef<'_>, out: &mut impl RowSink) {
+    fn append(&self, row: RowRef<'_>, out: &mut impl RowSink) {
         out.words().extend([0, 0]);
-        out.predicates().unwrap().push((1, self.0.clone()));
+        out.predicate(1, row.managers[0], Function::TRUE);
     }
 }
 
@@ -356,18 +410,17 @@ impl IntoRow for Misplaced {
 fn a_predicate_inside_a_scalar_is_rejected() {
     let mut cx = tiny();
     let r = bv(&mut cx, 70);
-    let p = cx.set(r.managers()[0], &[1, 0]);
-    symbolic(&cx, &r, Misplaced(p));
+    symbolic(&cx, &r, Misplaced);
 }
 
 /// Emits a ground word, then a predicate past the end of the row.
-struct Dangling(Predicate);
+struct Dangling;
 
 impl IntoRow for Dangling {
-    fn append(&self, _: RowRef<'_>, out: &mut impl RowSink) {
+    fn append(&self, row: RowRef<'_>, out: &mut impl RowSink) {
         out.words().push(1);
         let n = out.words().len();
-        out.predicates().unwrap().push((n, self.0.clone()));
+        out.predicate(n, row.managers[0], Function::TRUE);
     }
 }
 
@@ -376,17 +429,16 @@ impl IntoRow for Dangling {
 fn a_predicate_past_the_row_is_rejected() {
     let mut cx = tiny();
     let r = bv(&mut cx, 4);
-    let p = cx.set(r.managers()[0], &[1]);
-    symbolic(&cx, &r, Dangling(p));
+    symbolic(&cx, &r, Dangling);
 }
 
 /// Hands a predicate straight to the sink, bypassing the predicate adapter.
-struct Direct(Predicate);
+struct Direct(ManagerId);
 
 impl IntoRow for Direct {
     fn append(&self, _: RowRef<'_>, out: &mut impl RowSink) {
         out.words().push(0);
-        out.predicates().unwrap().push((0, self.0.clone()));
+        out.predicate(0, self.0, Function::TRUE);
     }
 }
 
@@ -396,19 +448,50 @@ fn a_direct_predicate_over_another_column_is_rejected() {
     let mut cx = tiny();
     let c = bv(&mut cx, 8).managers()[0];
     let r = bv(&mut cx, 4);
-    let p = cx.set(c, &[1]);
-    symbolic(&cx, &r, Direct(p));
+    symbolic(&cx, &r, Direct(c));
 }
 
 #[test]
-#[should_panic(expected = "predicate belongs to another context")]
+#[should_panic(expected = "predicate uses an incompatible manager")]
 fn a_direct_predicate_of_another_context_is_rejected() {
     let mut other = tiny();
     let c = bv(&mut other, 4).managers()[0];
-    let p = other.set(c, &[1]);
     let mut cx = tiny();
     let r = bv(&mut cx, 4);
-    symbolic(&cx, &r, Direct(p));
+    symbolic(&cx, &r, Direct(c));
+}
+
+#[test]
+fn native_row_arguments_require_the_destination_binding() {
+    let mut cx = tiny();
+    let row = bv(&mut cx, 4);
+    let other = cx.bind("bdd", row.sort().scalar());
+    let mut foreign = tiny();
+    let foreign = foreign.bind("sparse", row.sort().scalar());
+    for id in [other, foreign] {
+        rejects("predicate uses an incompatible manager", || {
+            symbolic(&cx, &row, (id, Function::TRUE));
+        });
+    }
+}
+
+#[test]
+fn a_foreign_destination_column_is_rejected_before_the_sink_sees_its_predicate() {
+    let cx = tiny();
+    let sort = cx.sorts().bv(4);
+    let foreign = tiny().bind("bdd", sort.scalar());
+    // A hand-built destination whose column belongs to another context.
+    let row = RowRef {
+        cx: &cx,
+        sort,
+        managers: &[foreign],
+        members: &[],
+    };
+    let mut out = Symbolic::default();
+    rejects("manager belongs to another context", || {
+        (foreign, Function::TRUE).append(row, &mut out);
+    });
+    assert!(out.predicates.is_empty());
 }
 
 // --- literal packing --------------------------------------------------------
@@ -512,7 +595,6 @@ fn a_boolean_literal_without_the_boolean_sort_is_rejected() {
 #[test]
 fn predicate_slices_and_arrays_fill_rows() {
     let mut cx = tiny();
-    let c = bv(&mut cx, 4).managers()[0];
     let sort = cx.sorts().product([cx.sorts().bv(4), cx.sorts().bv(4)]);
     let pair = Row::bind(&mut cx, sort);
     let t = cx
@@ -520,18 +602,15 @@ fn predicate_slices_and_arrays_fill_rows() {
         .record("T", &[("a", cx.sorts().bv(4)), ("b", cx.sorts().bv(4))]);
     let sort = cx.sorts().product([t, cx.sorts().bv(4)]);
     let q = Row::bind(&mut cx, sort);
-    let (a, b) = (cx.set(c, &[1, 2]), cx.set(c, &[7]));
-    assert_eq!(
-        symbolic(&cx, &pair, [a.clone(), b.clone()]),
-        (vec![0, 0], vec![0, 1])
-    );
+    let a = (pair.managers()[0], Function::TRUE);
+    let b = (pair.managers()[1], Function::FALSE);
     assert_eq!(
         symbolic(&cx, &pair, &[&a, &b][..]),
         (vec![0, 0], vec![0, 1])
     );
     assert_eq!(symbolic(&cx, &pair, [&b, &a]), (vec![0, 0], vec![0, 1]));
     assert_eq!(
-        symbolic(&cx, &pair, vec![a.clone(), a.clone()].as_slice()),
+        symbolic(&cx, &pair, [&a, &a].as_slice()),
         (vec![0, 0], vec![0, 1])
     );
     // Inside a tuple, a predicate slice spans the members its length covers.
@@ -540,19 +619,20 @@ fn predicate_slices_and_arrays_fill_rows() {
         (vec![0, 0, 3], vec![0, 1])
     );
     assert_eq!(
-        symbolic(&cx, &q, ([&b, &b, &b], [] as [&Predicate; 0])),
+        symbolic(&cx, &q, ([&b, &b, &b], [] as [&(ManagerId, Function); 0])),
         (vec![0, 0, 0], vec![0, 1, 2])
     );
+    assert_eq!(symbolic(&cx, &pair, [a, b]), (vec![0, 0], vec![0, 1]));
 }
 
 #[test]
 fn empty_predicate_groups_pack_before_between_and_after_members() {
     let mut cx = tiny();
     let r = bv(&mut cx, 4);
-    let predicates: &[Predicate] = &[];
-    let borrowed: &[&Predicate] = &[];
-    let owned: [Predicate; 0] = [];
-    let refs: [&Predicate; 0] = [];
+    let predicates: &[(ManagerId, Function)] = &[];
+    let borrowed: &[&(ManagerId, Function)] = &[];
+    let owned: [(ManagerId, Function); 0] = [];
+    let refs: [&(ManagerId, Function); 0] = [];
     assert_eq!(words(&cx, &r, (predicates, 7_u8)), [7]);
     assert_eq!(words(&cx, &r, (borrowed, 7_u8)), [7]);
     assert_eq!(words(&cx, &r, (owned, 7_u8)), [7]);
@@ -567,8 +647,7 @@ fn empty_predicate_groups_pack_before_between_and_after_members() {
     assert_eq!(words(&cx, &mixed, (predicates, 7_u8)), [7]);
     // A nonempty slice, like a scalar, needs a unit for an empty record on
     // either side, but spans one between its columns.
-    let c = r.managers()[0];
-    let p = cx.set(c, &[1]);
+    let p = (r.managers()[0], Function::TRUE);
     let sort = cx.sorts().product([r.sort(), empty]);
     let trailing = Row::bind(&mut cx, sort);
     let sort = cx.sorts().product([r.sort(), empty, r.sort()]);
@@ -590,13 +669,12 @@ fn empty_predicate_groups_pack_before_between_and_after_members() {
 #[should_panic(expected = "row arguments must match the destination members")]
 fn a_predicate_slice_across_a_member_is_rejected() {
     let mut cx = tiny();
-    let c = bv(&mut cx, 4).managers()[0];
     let t = cx
         .sorts()
         .record("T", &[("a", cx.sorts().bv(4)), ("b", cx.sorts().bv(4))]);
     let sort = cx.sorts().product([t, cx.sorts().bv(4)]);
     let q = Row::bind(&mut cx, sort);
-    let a = cx.set(c, &[1]);
+    let a = (q.managers()[0], Function::TRUE);
     symbolic(&cx, &q, ([&a], &a, 3_u8));
 }
 
@@ -604,11 +682,9 @@ fn a_predicate_slice_across_a_member_is_rejected() {
 #[should_panic(expected = "predicate row has the wrong column count")]
 fn a_short_predicate_row_is_rejected() {
     let mut cx = tiny();
-    let c = bv(&mut cx, 4).managers()[0];
-    let a = cx.set(c, &[1]);
     let sort = cx.sorts().product([cx.sorts().bv(4), cx.sorts().bv(4)]);
     let pair = Row::bind(&mut cx, sort);
-    symbolic(&cx, &pair, [&a]);
+    symbolic(&cx, &pair, [(pair.managers()[0], Function::TRUE)]);
 }
 
 #[test]
@@ -616,53 +692,7 @@ fn a_short_predicate_row_is_rejected() {
 fn a_predicate_in_a_ground_sink_is_rejected() {
     let mut cx = tiny();
     let r = bv(&mut cx, 4);
-    let a = cx.set(r.managers()[0], &[1]);
-    words(&cx, &r, &a);
-}
-
-#[test]
-#[should_panic(expected = "predicate uses an incompatible manager")]
-fn a_predicate_over_another_column_is_rejected() {
-    let mut cx = tiny();
-    let c = bv(&mut cx, 4).managers()[0];
-    let r = bv(&mut cx, 8);
-    let a = cx.set(c, &[1]);
-    symbolic(&cx, &r, &a);
-}
-
-#[test]
-#[should_panic(expected = "predicate belongs to another context")]
-fn a_predicate_of_another_context_is_rejected() {
-    let mut other = tiny();
-    let c = bv(&mut other, 4).managers()[0];
-    let a = other.set(c, &[1]);
-    let mut cx = tiny();
-    let r = bv(&mut cx, 4);
-    symbolic(&cx, &r, &a);
-}
-
-#[test]
-fn predicate_adapters_check_the_binding_before_writing() {
-    let mut cx = tiny();
-    let row = bv(&mut cx, 4);
-    let wide = bv(&mut cx, 8);
-    let mut other = tiny();
-    let foreign = bv(&mut other, 4);
-    let view = RowRef {
-        cx: &cx,
-        sort: row.sort(),
-        managers: row.managers(),
-        members: &[],
-    };
-    for (p, message) in [
-        (cx.set(wide.managers()[0], &[1]), "incompatible manager"),
-        (other.set(foreign.managers()[0], &[1]), "another context"),
-    ] {
-        let mut out = Symbolic::default();
-        rejects(message, || p.append(view, &mut out));
-        rejects(message, || [&p].append(view, &mut out));
-        assert!(out.words.is_empty() && out.predicates.is_empty());
-    }
+    words(&cx, &r, (r.managers()[0], Function::TRUE));
 }
 
 #[test]
@@ -670,30 +700,32 @@ fn successive_appends_preserve_words_and_predicates() {
     let mut cx = tiny();
     let wide = bv(&mut cx, 70);
     let narrow = bv(&mut cx, 4);
-    let p = cx.set(wide.managers()[0], &[1, 0]);
+    let p = (wide.managers()[0], Function::TRUE);
     let mut out = Symbolic::default();
-    row::append(&cx, &p, &wide, &mut out);
+    row::append(&cx, p, &wide, &mut out);
     row::append(&cx, 7_u8, &narrow, &mut out);
-    row::append(&cx, &p, &wide, &mut out);
+    row::append(&cx, p, &wide, &mut out);
     assert_eq!(out.words, [0, 0, 7, 0, 0]);
     assert_eq!(
         out.predicates.iter().map(|(i, _)| *i).collect::<Vec<_>>(),
         [0, 3]
     );
-    for (_, q) in &out.predicates {
-        assert_eq!(q.manager(), p.manager());
-        assert_eq!(q.function(), p.function());
-    }
+    assert!(
+        out.predicates
+            .iter()
+            .all(|&(_, id)| id == wide.managers()[0])
+    );
 }
 
 /// Emits two one-word predicates at the supplied offsets.
-struct Offsets([usize; 2], Predicate);
+struct Offsets([usize; 2]);
 
 impl IntoRow for Offsets {
-    fn append(&self, _: RowRef<'_>, out: &mut impl RowSink) {
+    fn append(&self, row: RowRef<'_>, out: &mut impl RowSink) {
         out.words().extend([0, 0]);
-        let v = out.predicates().unwrap();
-        v.extend(self.0.map(|i| (i, self.1.clone())));
+        for offset in self.0 {
+            out.predicate(offset, row.managers[0], Function::TRUE);
+        }
     }
 }
 
@@ -703,7 +735,6 @@ fn every_new_predicate_offset_is_checked_after_a_prefix() {
     let n = cx.sorts().bv(4);
     let sort = cx.sorts().product([n, n]);
     let pair = Row::bind(&mut cx, sort);
-    let p = cx.set(pair.managers()[0], &[1]);
     // Before the prefix boundary, duplicated, descending, and past the row.
     for (offsets, message) in [
         ([0, 2], "predicate must start at a scalar boundary"),
@@ -716,7 +747,7 @@ fn every_new_predicate_offset_is_checked_after_a_prefix() {
             predicates: Vec::new(),
         };
         rejects(message, || {
-            row::append(&cx, Offsets(offsets, p.clone()), &pair, &mut out);
+            row::append(&cx, Offsets(offsets), &pair, &mut out);
         });
     }
 }
@@ -799,7 +830,7 @@ fn extra_record_arguments_are_rejected() {
 
 #[test]
 fn record_fields_require_complete_spans_directly_and_when_nested() {
-    fn check<A: IntoRow + Clone>(
+    fn check<A: IntoRow>(
         cx: &Context,
         direct: &Row,
         binary: &Row,
@@ -807,35 +838,20 @@ fn record_fields_require_complete_spans_directly_and_when_nested() {
         arg: A,
         leading: bool,
     ) {
-        assert!(catch_unwind(AssertUnwindSafe(|| symbolic(cx, direct, (arg.clone(),)))).is_err());
-        assert!(
-            catch_unwind(AssertUnwindSafe(|| symbolic(
-                cx,
-                binary,
-                ((arg.clone(),), 0_u8)
-            )))
-            .is_err()
-        );
-        assert!(
-            catch_unwind(AssertUnwindSafe(|| symbolic(cx, nested, ((arg.clone(),),)))).is_err()
-        );
+        assert!(catch_unwind(AssertUnwindSafe(|| symbolic(cx, direct, (&arg,)))).is_err());
+        assert!(catch_unwind(AssertUnwindSafe(|| symbolic(cx, binary, ((&arg,), 0_u8)))).is_err());
+        assert!(catch_unwind(AssertUnwindSafe(|| symbolic(cx, nested, ((&arg,),)))).is_err());
         if leading {
+            assert_eq!(symbolic(cx, direct, (((), &arg),)), (vec![0], vec![0]));
             assert_eq!(
-                symbolic(cx, direct, (((), arg.clone()),)),
-                (vec![0], vec![0])
-            );
-            assert_eq!(
-                symbolic(cx, binary, ((((), arg.clone()),), 0_u8)),
+                symbolic(cx, binary, ((((), &arg),), 0_u8)),
                 (vec![0, 0], vec![0])
             );
             assert_eq!(symbolic(cx, nested, ((((), arg),),)), (vec![0], vec![0]));
         } else {
+            assert_eq!(symbolic(cx, direct, ((&arg, ()),)), (vec![0], vec![0]));
             assert_eq!(
-                symbolic(cx, direct, ((arg.clone(), ()),)),
-                (vec![0], vec![0])
-            );
-            assert_eq!(
-                symbolic(cx, binary, (((arg.clone(), ()),), 0_u8)),
+                symbolic(cx, binary, (((&arg, ()),), 0_u8)),
                 (vec![0, 0], vec![0])
             );
             assert_eq!(symbolic(cx, nested, (((arg, ()),),)), (vec![0], vec![0]));
@@ -866,10 +882,10 @@ fn record_fields_require_complete_spans_directly_and_when_nested() {
                 Row::new(&cx, row.sort(), layout.into(), 0)
             };
             let (direct, binary, nested) = (replace(direct), replace(binary), replace(nested));
-            let p = cx.set(c, &[0]);
-            let owned = [p.clone()];
-            let borrowed = [&p];
-            check(&cx, &direct, &binary, &nested, owned.clone(), leading);
+            let p = (c, Function::TRUE);
+            let owned = [p];
+            let borrowed = [&owned[0]];
+            check(&cx, &direct, &binary, &nested, owned, leading);
             check(&cx, &direct, &binary, &nested, borrowed, leading);
             check(&cx, &direct, &binary, &nested, owned.as_slice(), leading);
             check(&cx, &direct, &binary, &nested, borrowed.as_slice(), leading);
@@ -1046,9 +1062,9 @@ fn nested_groups_infer_spans_from_record_members() {
     // A predicate slice reports its own length as its arity.
     let sort = cx.sorts().product([n, n, n]);
     let s = Row::bind(&mut cx, sort);
-    let p = cx.set(s.managers()[0], &[1, 2]);
+    let p = (r.managers()[0], Function::TRUE);
     assert_eq!(
-        symbolic(&cx, &s, (&[p.clone(), p][..], 9_u8)),
+        symbolic(&cx, &s, (&[&p, &p][..], 9_u8)),
         (vec![0, 0, 9], vec![0, 1])
     );
     // A unit component claims no members at all.

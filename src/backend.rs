@@ -72,6 +72,68 @@ impl Function {
     }
 }
 
+/// Owns one native function reference until it is transferred or released.
+///
+/// Copying a [`Function`] token leaves its reference count unchanged.
+/// An index builder uses this guard to hold a partition until a node takes
+/// ownership. An insertion batch uses it to keep a row's predicate live
+/// through index construction.
+///
+/// On drop, the guard calls [`FunctionManager::dec_ref`] if it still owns the
+/// reference. This also happens on early return and during panic unwinding.
+///
+/// Retaining a function and dropping a guard may enter the manager's store.
+/// Within a selector, both are subject to the store access rules of
+/// [`FunctionManager::refine`].
+#[must_use = "dropping the guard releases its function reference"]
+pub struct FunctionGuard<'a> {
+    /// The function manager that interprets and releases the function.
+    pub manager: &'a dyn FunctionManager,
+    /// The owned function, or `None` once its reference is transferred.
+    pub f: Option<Function>,
+}
+
+impl<'a> FunctionGuard<'a> {
+    /// Takes ownership of one reference to `f` in `mgr`.
+    pub fn new(mgr: &'a dyn FunctionManager, f: Function) -> Self {
+        Self {
+            manager: mgr,
+            f: Some(f),
+        }
+    }
+
+    /// Acquires and owns an additional reference to `f` in `mgr`.
+    pub fn retain(mgr: &'a dyn FunctionManager, f: Function) -> Self {
+        mgr.inc_ref(f);
+        Self::new(mgr, f)
+    }
+
+    /// The live function token whose reference the guard keeps.
+    ///
+    /// # Panics
+    ///
+    /// Panics if the reference has been transferred.
+    pub fn function(&self) -> Function {
+        self.f.expect("temporary root must still be owned")
+    }
+}
+
+impl fmt::Debug for FunctionGuard<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("FunctionGuard")
+            .field("f", &self.f)
+            .finish_non_exhaustive()
+    }
+}
+
+impl Drop for FunctionGuard<'_> {
+    fn drop(&mut self) {
+        if let Some(f) = self.f {
+            self.manager.dec_ref(f);
+        }
+    }
+}
+
 /// A Boolean operation over two predicates.
 ///
 /// The `AndNot` operation is directional. The others are commutative.
